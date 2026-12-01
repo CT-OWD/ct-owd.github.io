@@ -396,13 +396,15 @@ function buildStyle() {
     { selector: "edge", style: {
       width: 2.5, "line-color": "data(color)", "curve-style": "bezier", "font-family": FONT,
       "source-label": "data(a_port)", "target-label": "data(b_port)",
-      "source-text-offset": 42, "target-text-offset": 42,
-            "font-size": 8.5, color: c.ink,
+      "source-text-offset": "data(toff)", "target-text-offset": "data(toff)",
+      "font-size": 8.5, color: c.ink,
       "text-background-color": c.tag, "text-background-opacity": 1,
       "text-background-padding": 2, "text-background-shape": "roundrectangle",
       "text-border-width": 1, "text-border-color": "data(color)", "text-border-opacity": 1,
       "min-zoomed-font-size": 7
     }},
+    /* Parallel links between the same two devices: each gets its own curve (see parallelInfo) so lines and labels never stack. */
+    { selector: "edge[pcount > 1]", style: { "curve-style": "unbundled-bezier", "control-point-weights": 0.5, "control-point-distances": "data(cpd)" } },
     { selector: 'edge[layer="logical"]', style: { "line-style": "dashed", "line-dash-pattern": [7, 4] } },
     { selector: 'edge[media="wireless"]', style: { "line-style": "dotted" } },
     { selector: "edge", style: {
@@ -445,6 +447,53 @@ function currentViewLinks() {
   return visibleLinks().filter(l => !vs.size || linkInVlans(l, vs));
 }
 
+/* Parallel links. Edges between the same two devices are sorted by link id (stable across re-renders) and each is
+   given its own bow: neighbouring curves are at least PAR_GAP apart at the middle (more than the widest line, with room
+   for the speed tags), and the groups of 3+ also stagger their port tags along the line so neighbours can't collide
+   where the curves converge on the devices (2 tiers, 3 from seven links). Index and count live in edge data (pidx/pcount); cpd is the signed
+   control-point distance (a quadratic bezier's midpoint sits half way to its control point, hence the factor 2). */
+const PAR_GAP = 22, PAR_GAP_FEW = 30, TAG_NEAR = 40;
+const cmpLid = (a, b) => String(a.id).localeCompare(String(b.id), undefined, { numeric: true }) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+function parallelInfo(links) {
+  const groups = new Map();
+  links.forEach(l => {
+    const key = l.a < l.b ? l.a + "\u0000" + l.b : l.b + "\u0000" + l.a;
+    (groups.get(key) || groups.set(key, []).get(key)).push(l);
+  });
+  const info = new Map();
+  groups.forEach(g => {
+    g.sort(cmpLid);
+    const n = g.length, gap = n <= 2 ? PAR_GAP_FEW : n <= 4 ? 26 : PAR_GAP;
+    const tiers = n >= 7 ? 3 : n >= 3 ? 2 : 1;
+    let step = 0;
+    if (tiers > 1) {
+      const A = tagPos(g[0].a), B = tagPos(g[0].b);
+      const len = A && B ? Math.hypot(A.x - B.x, A.y - B.y) : 300;
+      step = Math.max(0, Math.min(34, (len / 2 - 55 - TAG_NEAR) / (tiers - 1)));
+    }
+    g.forEach((l, i) => {
+      const sign = l.a < l.b ? 1 : -1;
+      info.set(l.id, { pidx: i, pcount: n, cpd: n > 1 ? Math.round(sign * 2 * (i - (n - 1) / 2) * gap * 100) / 100 : 0,
+                       toff: Math.round(TAG_NEAR + (i % tiers) * step) });
+    });
+  });
+  return info;
+}
+function tagPos(name) {
+  const n = cy.getElementById(nid(name));
+  if (n.length) return n.position();
+  const d = dev(name);
+  return d && hasPos(d) ? d : null;
+}
+/* Node positions change on layout and drag; re-derive the tag offsets for the multi-link groups then. */
+function refreshParallel() {
+  const info = parallelInfo(visibleLinks());
+  cy.batch(() => cy.edges("[pcount > 2]").forEach(e => {
+    const p = info.get(e.data("lid"));
+    if (p && p.toff !== e.data("toff")) e.data("toff", p.toff);
+  }));
+}
+
 function render(opts = {}) {
   if (curLayout) { try { curLayout.stop(); } catch {} curLayout = null; }
   const c = palette();
@@ -464,7 +513,9 @@ function render(opts = {}) {
     if (d.x != null && d.y != null) el.position = { x: d.x, y: d.y };
     els.push(el);
   });
-  visibleLinks().forEach(l => els.push({ group: "edges", data: {
+  const vlinks = visibleLinks(), par = parallelInfo(vlinks);
+  vlinks.forEach(l => els.push({ group: "edges", data: {
+    ...par.get(l.id),
     id: eid(l.id), lid: l.id, source: nid(l.a), target: nid(l.b), a_port: l.a_port || "", b_port: l.b_port || "",
     layer: l.layer, media: l.media, speed: l.speed || "", tentative: !!l.tentative,
     mid: [ui.showSpeed ? l.speed : "", l.tentative ? "?" : ""].filter(Boolean).join(" "),
@@ -583,7 +634,7 @@ function runLayout(name, markDirty) {
   const finish = () => {
     if (done) return; done = true;
     if (curLayout === layout) curLayout = null;
-    savePositions();
+    savePositions(); refreshParallel();
     if (markDirty) setDirty();
     else if (big && $("saveStatus").textContent === "Laying out\u2026") status(prevText, prevWarn);
   };
@@ -602,7 +653,7 @@ function savePositions() {
     if (d) { const p = n.position(); d.x = Math.round(p.x); d.y = Math.round(p.y); }
   });
 }
-cy.on("dragfree", "node", () => { savePositions(); setDirty(); });
+cy.on("dragfree", "node", () => { savePositions(); refreshParallel(); setDirty(); });
 
 /* Focus: VLAN filter or selected-device neighborhood */
 let focusNode = null;
