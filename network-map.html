@@ -170,8 +170,10 @@ td a, .issue a { color: inherit; text-decoration: underline; text-decoration-col
     <button data-view="logical" aria-pressed="false">Logical</button>
     <button data-view="both" aria-pressed="false">Both</button>
   </div>
-  <label class="ctl">Find <input id="search" type="search" placeholder="Name or IP, then Enter"></label>
-  <label class="ctl">VLAN <input id="vlan" class="vlan" type="text" inputmode="numeric" placeholder="e.g. 20"></label>
+  <label class="ctl">Find <input id="search" type="search" placeholder="Name, IP, site or model, then Enter"></label>
+  <span id="searchMsg" role="status" aria-live="polite" class="ctl"></span>
+  <label class="ctl">VLAN <input id="vlan" class="vlan" type="text" aria-describedby="vlanHint" placeholder="e.g. 20 or 10-20"></label>
+  <span id="vlanHint" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap">Enter a VLAN ID, a range such as 10-20, or a list such as 10,20.</span>
   <label class="ctl">Arrange
     <select id="layout">
       <option value="cose">Force-directed</option>
@@ -366,13 +368,32 @@ let idCounter = 1;
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const dev = name => state.devices.find(d => d.name === name);
-const lnk = id => state.links.find(l => l.id === id);
+/* O(1) lookups. Indexes rebuild when the state arrays change identity/length, on a miss, or on demand. */
+const idx = { dArr: null, dLen: -1, lArr: null, lLen: -1, dev: new Map(), devCI: new Map(), lnk: new Map() };
+function rebuildIndex() {
+  idx.dev = new Map(); idx.devCI = new Map(); idx.lnk = new Map();
+  state.devices.forEach(d => { idx.dev.set(d.name, d); if (!idx.devCI.has(d.name.toLowerCase())) idx.devCI.set(d.name.toLowerCase(), d); });
+  state.links.forEach(l => idx.lnk.set(l.id, l));
+  idx.dArr = state.devices; idx.dLen = state.devices.length; idx.lArr = state.links; idx.lLen = state.links.length;
+}
+const idxStale = () => idx.dArr !== state.devices || idx.dLen !== state.devices.length || idx.lArr !== state.links || idx.lLen !== state.links.length;
+function lookup(map, key, ok) {
+  if (idxStale()) rebuildIndex();
+  let v = map().get(key);
+  if (v && ok(v)) return v;
+  rebuildIndex();
+  v = map().get(key);
+  return v && ok(v) ? v : undefined;
+}
+const dev = name => lookup(() => idx.dev, name, d => d.name === name);
+const lnk = id => lookup(() => idx.lnk, id, l => l.id === id);
+const nid = name => "n:" + name;
+const eid = id => "e:" + id;
 const natural = (a, b) => String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: "base" });
 
 function newId() {
   let id;
-  do { id = "L" + (idCounter++); } while (state.links.some(l => l.id === id));
+  do { id = "L" + (idCounter++); } while (lnk(id));
   return id;
 }
 /* ---------- Autosave (browser localStorage) ---------- */
@@ -502,7 +523,7 @@ function normalizeState(raw) {
   const prefs = raw.prefs && typeof raw.prefs === "object" ? raw.prefs : {};
   return { devices, links, plans: uniquePlans, prefs, savedAt: Number.isFinite(Number(raw.savedAt)) ? Number(raw.savedAt) : 0 };
 }
-const devCI = name => { const k = String(name ?? "").trim().toLowerCase(); return state.devices.find(d => d.name.toLowerCase() === k); };
+const devCI = name => { const k = String(name ?? "").trim().toLowerCase(); return lookup(() => idx.devCI, k, d => d.name.toLowerCase() === k); };
 
 window.addEventListener("beforeunload", e => {
   if (saveTimer) saveNow();
@@ -599,20 +620,23 @@ function visibleLinks() {
 function render(opts = {}) {
   const c = palette();
   const els = [];
+  rebuildIndex();
+  const anyPlaced = state.devices.some(hasPos);
+  if (anyPlaced) placeNewDevices();
   if (ui.groupSites) {
     [...new Set(state.devices.map(d => d.site).filter(Boolean))].forEach(s =>
       els.push({ group: "nodes", data: { id: "site::" + s, label: s, isSite: true, color: c.group, shape: "round-rectangle" } }));
   }
   state.devices.forEach(d => {
     const st = stOf(d);
-    const data = { id: d.name, status: st, label: d.name + (st === "offline" ? "\n(offline)" : st === "unknown" ? "\n(status unknown)" : ""), type: d.type, color: c.type[d.type] || c.type.other, shape: SHAPES[d.type] || "diamond" };
+    const data = { id: nid(d.name), name: d.name, status: st, label: d.name + (st === "offline" ? "\n(offline)" : st === "unknown" ? "\n(status unknown)" : ""), type: d.type, color: c.type[d.type] || c.type.other, shape: SHAPES[d.type] || "diamond" };
     if (ui.groupSites && d.site) data.parent = "site::" + d.site;
     const el = { group: "nodes", data };
     if (d.x != null && d.y != null) el.position = { x: d.x, y: d.y };
     els.push(el);
   });
   visibleLinks().forEach(l => els.push({ group: "edges", data: {
-    id: l.id, source: l.a, target: l.b, a_port: l.a_port || "", b_port: l.b_port || "",
+    id: eid(l.id), lid: l.id, source: nid(l.a), target: nid(l.b), a_port: l.a_port || "", b_port: l.b_port || "",
     layer: l.layer, media: l.media, speed: l.speed || "", tentative: !!l.tentative,
     mid: [ui.showSpeed ? l.speed : "", l.tentative ? "?" : ""].filter(Boolean).join(" "),
     color: c.media[l.media] || c.media.other
@@ -633,9 +657,25 @@ function render(opts = {}) {
   renderOutage();
   $("empty").style.display = state.devices.length ? "none" : "grid";
 
-  const unplaced = state.devices.some(d => d.x == null || d.y == null);
-  if (opts.layout || unplaced) runLayout(opts.layout || ui.layout, opts.markDirty !== false && !!opts.layout);
+  if (opts.layout || !anyPlaced) runLayout(opts.layout || ui.layout, opts.markDirty !== false && !!opts.layout);
   else if (opts.fit) cy.fit(undefined, 40);
+}
+
+const hasPos = d => Number.isFinite(d.x) && Number.isFinite(d.y);
+/* Put devices without a position next to a placed neighbor (or the viewport centre) instead of re-running layout. */
+function placeNewDevices() {
+  const ext = cy.extent();
+  const centre = { x: (ext.x1 + ext.x2) / 2, y: (ext.y1 + ext.y2) / 2 };
+  const kids = new Map();
+  state.devices.filter(d => !hasPos(d)).forEach(d => {
+    const nb = state.links.map(l => l.a === d.name ? dev(l.b) : l.b === d.name ? dev(l.a) : null).find(x => x && hasPos(x));
+    const key = nb ? nb.name : "\u0000centre", count = kids.get(key) || 0;
+    kids.set(key, count + 1);
+    const base = nb || centre, ang = count * 2.4 + 0.6;
+    const r = nb ? 110 + 15 * Math.floor(count / 6) : count * 30;
+    d.x = Math.round(base.x + Math.cos(ang) * r);
+    d.y = Math.round(base.y + Math.sin(ang) * r);
+  });
 }
 
 function runLayout(name, markDirty) {
@@ -663,7 +703,7 @@ function runLayout(name, markDirty) {
 function savePositions() {
   cy.nodes().forEach(n => {
     if (n.isParent()) return;
-    const d = dev(n.id());
+    const d = dev(n.data("name"));
     if (d) { const p = n.position(); d.x = Math.round(p.x); d.y = Math.round(p.y); }
   });
 }
@@ -673,9 +713,9 @@ cy.on("dragfree", "node", () => { savePositions(); setDirty(); });
 let focusNode = null;
 function applyFocus() {
   cy.elements().removeClass("faded hl");
-  const v = parseInt(ui.vlan, 10);
+  const vs = vlanSet(ui.vlan);
   if (focusNode) {
-    const n = cy.getElementById(focusNode);
+    const n = cy.getElementById(nid(focusNode));
     if (n.length) {
       cy.elements().not(":parent").addClass("faded");
       n.closedNeighborhood().removeClass("faded");
@@ -690,8 +730,8 @@ function applyFocus() {
     bad.connectedEdges().addClass("hl");
     return;
   }
-  if (!isNaN(v)) {
-    const keep = cy.edges().filter(e => vlanSet((lnk(e.id()) || {}).vlans).has(v));
+  if (vs.size) {
+    const keep = cy.edges().filter(e => { const l = lnk(e.data("lid")); return l && [...vlanSet(l.vlans)].some(x => vs.has(x)); });
     cy.elements().addClass("faded");
     keep.removeClass("faded").addClass("hl");
     keep.connectedNodes().removeClass("faded");
@@ -702,9 +742,9 @@ function applyFocus() {
 cy.on("tap", "node", e => {
   const n = e.target;
   if (n.isParent()) return;
-  focusNode = n.id(); applyFocus(); showDevice(n.id());
+  focusNode = n.data("name"); applyFocus(); showDevice(focusNode);
 });
-cy.on("tap", "edge", e => { focusNode = null; applyFocus(); showLink(e.target.id()); });
+cy.on("tap", "edge", e => { focusNode = null; applyFocus(); showLink(e.target.data("lid")); });
 cy.on("tap", e => {
   if (e.target === cy) { focusNode = null; applyFocus(); clearSelection(); }
 });
@@ -714,7 +754,7 @@ function clearSelection() {
   $("selBody").innerHTML = '<p class="hint">Click a device to see its ports and neighbors, or a link to see both ends.</p>';
 }
 function selectDevice(name) {
-  const n = cy.getElementById(name);
+  const n = cy.getElementById(nid(name));
   cy.$(":selected").unselect();
   if (n.length) { n.select(); cy.animate({ center: { eles: n }, zoom: Math.max(cy.zoom(), 1.1) }, { duration: 250 }); }
   focusNode = name; applyFocus(); showDevice(name);
@@ -723,7 +763,7 @@ function selectLink(id) {
   const l = lnk(id);
   if (!l) return;
   if (ui.view !== "both" && l.layer !== ui.view) setView("both");
-  const e = cy.getElementById(id);
+  const e = cy.getElementById(eid(id));
   cy.$(":selected").unselect();
   if (e.length) { e.select(); cy.animate({ center: { eles: e } }, { duration: 250 }); }
   focusNode = null; applyFocus(); showLink(id);
@@ -773,7 +813,7 @@ function showDevice(name) {
     if (!confirm(`Delete ${name}${n ? ` and its ${n} link${n > 1 ? "s" : ""}` : ""}?`)) return;
     state.links = state.links.filter(l => l.a !== name && l.b !== name);
     state.devices = state.devices.filter(x => x.name !== name);
-    focusNode = null; setDirty(); render(); clearSelection();
+    focusNode = null; reconcileForms(); setDirty(); render(); clearSelection();
   };
   wireLinks($("selBody"));
 }
@@ -814,7 +854,7 @@ function showLink(id) {
   $("sel_del").onclick = () => {
     if (!confirm(`Delete link ${l.a} ${l.a_port || ""} to ${l.b} ${l.b_port || ""}?`)) return;
     state.links = state.links.filter(x => x.id !== id);
-    setDirty(); render(); clearSelection();
+    reconcileForms(); setDirty(); render(); clearSelection();
   };
   wireLinks($("selBody"));
 }
@@ -826,6 +866,11 @@ function wireLinks(root) {
 
 /* ---------- Link form ---------- */
 let editingLink = null;
+/* Reset an edit form whose target no longer exists */
+function reconcileForms() {
+  if (editingLink && !lnk(editingLink)) clearLinkForm();
+  if (editingDevice && !dev(editingDevice)) clearDeviceForm();
+}
 function fillMediaOptions(layer, selected) {
   $("l_media").innerHTML = Object.entries(MEDIA[layer]).map(([k, v]) =>
     `<option value="${k}"${k === selected ? " selected" : ""}>${v}</option>`).join("");
@@ -843,6 +888,7 @@ function clearLinkForm() {
 }
 function editLink(id) {
   const l = lnk(id);
+  if (!l) return;
   editingLink = id;
   $("l_a").value = l.a; $("l_a_port").value = l.a_port || "";
   $("l_b").value = l.b; $("l_b_port").value = l.b_port || "";
@@ -856,6 +902,10 @@ function editLink(id) {
 }
 $("l_clear").onclick = clearLinkForm;
 $("l_save").onclick = () => {
+  if (editingLink && !lnk(editingLink)) {
+    clearLinkForm();
+    return msg("l_msg", "That link was deleted, so nothing was updated. Fill in the form to add a new link.", true);
+  }
   let a = $("l_a").value.trim(), b = $("l_b").value.trim();
   if (!a || !b) return msg("l_msg", "Enter a device on both ends.", true);
   if (a.toLowerCase() === b.toLowerCase()) return msg("l_msg", "Both ends are the same device. Pick a different device for end B.", true);
@@ -897,6 +947,7 @@ function clearDeviceForm() {
 }
 function editDevice(name) {
   const d = dev(name);
+  if (!d) return;
   editingDevice = name;
   $("d_name").value = d.name; $("d_type").value = d.type; $("d_site").value = d.site || "";
   $("d_model").value = d.model || ""; $("d_ip").value = d.mgmt_ip || ""; $("d_notes").value = d.notes || "";
@@ -908,6 +959,10 @@ function editDevice(name) {
 }
 $("d_clear").onclick = clearDeviceForm;
 $("d_save").onclick = () => {
+  if (editingDevice && !dev(editingDevice)) {
+    clearDeviceForm();
+    return msg("d_msg", "That device was deleted, so nothing was updated. Fill in the form to add a new device.", true);
+  }
   const name = $("d_name").value.trim();
   if (!name) return msg("d_msg", "Enter a device name.", true);
   if (name !== editingDevice && devCI(name) && devCI(name) !== dev(editingDevice)) return msg("d_msg", `${name} already exists. Use a different name or edit that device.`, true);
@@ -968,10 +1023,10 @@ function renderIssues() {
 /* ---------- Header controls ---------- */
 function setView(v, silent) {
   ui.view = v;
-  document.querySelectorAll(".seg button").forEach(b => b.setAttribute("aria-pressed", b.dataset.view === v));
+  document.querySelectorAll("[data-view]").forEach(b => b.setAttribute("aria-pressed", b.dataset.view === v));
   if (!silent) { render(); setDirty(); }
 }
-document.querySelectorAll(".seg button").forEach(b => b.onclick = () => setView(b.dataset.view));
+document.querySelectorAll("[data-view]").forEach(b => b.onclick = () => setView(b.dataset.view));
 $("vlan").oninput = () => { ui.vlan = $("vlan").value.trim(); focusNode = null; applyFocus(); };
 $("layout").onchange = () => { ui.layout = $("layout").value; setDirty(); };
 $("relayout").onclick = () => runLayout(ui.layout, true);
@@ -981,14 +1036,19 @@ $("showSpeed").onchange = () => { ui.showSpeed = $("showSpeed").checked; render(
 $("showTentative").onchange = () => { ui.showTentative = $("showTentative").checked; render(); setDirty(); };
 $("outageFocus").onchange = () => { ui.outageFocus = $("outageFocus").checked; focusNode = null; applyFocus(); };
 $("fit").onclick = () => cy.fit(undefined, 40);
+let searchQ = "", searchIdx = -1;
+$("search").oninput = () => { searchQ = ""; searchIdx = -1; $("searchMsg").textContent = ""; };
 $("search").onkeydown = e => {
   if (e.key !== "Enter") return;
+  e.preventDefault();
   const q = $("search").value.trim().toLowerCase();
-  if (!q) return;
-  const hit = state.devices.find(d => d.name.toLowerCase() === q || (d.mgmt_ip || "").toLowerCase() === q)
-           || state.devices.find(d => d.name.toLowerCase().includes(q) || (d.mgmt_ip || "").toLowerCase().includes(q));
-  if (hit) selectDevice(hit.name);
-  else $("search").setCustomValidity("No device matches"), $("search").reportValidity(), setTimeout(() => $("search").setCustomValidity(""), 1500);
+  if (!q) { $("searchMsg").textContent = ""; return; }
+  const hits = state.devices.filter(d => [d.name, d.mgmt_ip, d.site, d.model].some(f => String(f || "").toLowerCase().includes(q)));
+  if (!hits.length) { searchQ = ""; searchIdx = -1; $("searchMsg").textContent = "No match"; return; }
+  if (q !== searchQ) { searchQ = q; searchIdx = -1; }
+  searchIdx = (searchIdx + 1) % hits.length;
+  $("searchMsg").textContent = `Match ${searchIdx + 1} of ${hits.length}`;
+  selectDevice(hits[searchIdx].name);
 };
 
 function renderOutage() {
@@ -1144,7 +1204,7 @@ $("importFile").onchange = async e => {
       const dropD = rawData.devices.length - data.devices.length, dropL = rawData.links.length - data.links.length;
       state = { devices: data.devices, links: data.links };
       if (Array.isArray(rawData.plans)) await replacePlansFromJson(rawData.plans);
-      focusNode = null; render({ fit: true }); setDirty();
+      focusNode = null; reconcileForms(); render({ fit: true }); setDirty();
       const dropped = [dropL > 0 ? `${dropL} invalid or duplicate link${dropL === 1 ? "" : "s"}` : "", dropD > 0 ? `${dropD} invalid or duplicate device${dropD === 1 ? "" : "s"}` : ""].filter(Boolean);
       msg("data_msg", `Loaded ${state.devices.length} devices and ${state.links.length} links.` + (dropped.length ? " Skipped " + dropped.join(" and ") + "." : ""));
     } else {
@@ -1170,7 +1230,7 @@ $("importFile").onchange = async e => {
           seen.add(k); state.links.push(nl);
           added++;
         });
-        setDirty(); render({ layout: newDevs ? ui.layout : null });
+        setDirty(); render({ fit: !!newDevs });
         msg("data_msg", `Added ${added} links and ${newDevs} new devices.` + (dupes ? ` Skipped ${dupes} duplicate link${dupes === 1 ? "" : "s"}.` : "") + (skipped ? ` Skipped ${skipped} invalid row${skipped === 1 ? "" : "s"}.` : ""));
       } else if (keys.includes("name")) {
         let added = 0, updated = 0;
@@ -1193,7 +1253,7 @@ $("importFile").onchange = async e => {
 };
 $("loadSample").onclick = () => {
   if (state.devices.length && !confirm("Replace the current map with the sample?")) return;
-  loadSample(); setDirty();
+  loadSample(); reconcileForms(); setDirty();
 };
 $("clearAll").onclick = () => {
   if ((state.devices.length || plans.length) && !confirm("Clear every device, link, and floor plan? The copy saved in this browser is cleared too. Export JSON first if you want a backup.")) return;
