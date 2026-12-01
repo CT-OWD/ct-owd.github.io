@@ -20,7 +20,7 @@ Everything stays in the browser:
 - `localStorage` key `network-map:v1` - the autosaved map (devices, links, positions, plan placement). A copy of unreadable data is kept under `network-map:v1:corrupt`.
 - IndexedDB database `network-map` - floor plan images (too large for localStorage).
 
-Use Export JSON for backups or to move the map to another browser; CSV import/export covers links and devices.
+Use Export JSON (or a floor-plan bundle) for backups or to move the map to another browser; CSV import/export covers links and devices.
 
 ## PNG export and legend
 
@@ -64,6 +64,24 @@ Import and export > Share link makes a URL that carries the whole map: `<page UR
 - A link made from a `file://` page only opens on the same computer; make links from the https page.
 - Links are not signed: whoever holds a link can alter it, and the receiver can't tell who made it.
 - Links need `CompressionStream`/`DecompressionStream` with `deflate-raw` (Chrome/Edge 103+, Firefox 113+, Safari 16.4+).
+
+## Floor-plan bundle
+
+**What Export JSON already carries.** Export JSON writes `{ version: 1, devices, links, plans }` where each plan is `{ id, name, x, y, w, h, scale, opacity, visible, image }` (`image` is the stored data URL, or `null` if it is missing from this browser; plan order is drawing order). Positions of devices are in the devices. Import JSON restores plans that have a valid image (`IMG_RE`: PNG, JPEG, WebP or GIF data URL), after the confirmation and the pre-import backup. It has no size or count limits, no encryption and no redaction. That format and its import are unchanged.
+
+**Bundle.** Import and export > Floor-plan bundle > Export bundle writes `network-map-bundle-YYYY-MM-DD.json` (`network-map-bundle-encrypted-...` with a passphrase):
+
+```
+{ "format": "network-map-bundle", "version": 1, "created": "<ISO time>",
+  "map":   { "version": 1, "devices": [...], "links": [...] },        // the Export JSON shape, without plans
+  "plans": [ { "id", "name", "x", "y", "w", "h", "scale", "opacity", "visible", "image": "data:image/png|jpeg|webp|gif;base64,..." } ] }
+```
+
+With a passphrase the whole object above is encrypted and the file is `{ "format": "network-map-bundle", "version": 1, "encrypted": true, "kdf": { "name": "PBKDF2", "hash": "SHA-256", "iterations": 600000, "salt": <base64, 16 bytes> }, "cipher": "AES-GCM", "iv": <base64, 12 bytes>, "data": <base64 ciphertext> }`. AES-GCM additional data is `network-map bundle v1`. The passphrase rules, the **Generate passphrase** words and the "needs a secure page" behaviour are the same as for share links (at least 12 characters; the field is disabled with an explanation where `crypto.subtle` is missing). "Omit IP addresses" and "Omit notes" work as for share links (default off; plan names are scrubbed of IP-like text too, images are not touched). **Include floor plans** (default on) can be unticked. The result message shows the file size and warns above 25 MB (email and chat often refuse such files); plans whose image is missing in this browser are named in the message, never dropped silently. Images are the already-downscaled plan images (at most 2000 px). Plain bundles are readable by anyone who has the file; a lost passphrase can't be recovered.
+
+**Importing.** The normal **Import JSON, bundle or CSV** control recognises a bundle by its `format` field (a file over 64 MB is refused for every file type). Encrypted bundles open an inline dialog for the passphrase; a wrong one shows a message and can be retried. Everything is validated before anything changes: at most 1,000 devices, 5,000 links and 20 plans (more refuses the whole bundle), PBKDF2 iterations must be 600,000 to 5,000,000, each image at most 12 MB of base64, `IMG_RE`, magic bytes matching the declared type, header pixel size and then an `Image` decode (onload/onerror, 20 s timeout) both at most 8,000 px per side; map data goes through `normalizeState`, plans through `normalizePlan`, and names are only shown with `textContent`. A plan that fails is skipped and listed in the dialog before you confirm; the other plans still import. The dialog then says "Replaces your map (N devices, M links, K floor plans)" and offers **Import floor plans** (untick to keep your current plans). On **Replace my map**: the saved map is copied to `network-map:v1:before-import` (reason "bundle import"), all new images are written in one IndexedDB transaction (if it fails nothing changes), then the undo snapshot is taken and the map is swapped in and saved. Imported plans get new ids; the images of the plans being replaced stay in IndexedDB until the next bundle import, so Restore and Undo find them. Import is disabled in view-only mode and in frames.
+
+**Limits and caveats.** Large bundles are held in memory several times over while they are built or checked (a 13 MB bundle with three noisy images takes about 0.5 s to check and 0.15 s to apply; a 39 MB export about 1 s). Header sniffing covers PNG, GIF, JPEG and WebP; the final decode check relies on the browser. Floor plans are not included in share links: the share panel and the view-only banner say so, and a bundle file is the way to send them.
 
 ## Framing (clickjacking)
 

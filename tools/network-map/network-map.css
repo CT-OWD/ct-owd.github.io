@@ -216,20 +216,22 @@ fieldset.share .share-warn { color: var(--warn); }
 fieldset.share input[type="text"], fieldset.share input[type="password"] { width: 100%; }
 fieldset.share code { font-family: ui-monospace, Consolas, monospace; }
 .msg.warn { color: var(--warn); }
-#shareDlg {
+#shareDlg, #bundleDlg {
   width: min(460px, calc(100vw - 24px)); background: var(--surface); color: var(--ink);
   border: 1px solid var(--control-border); border-radius: 10px; padding: 16px;
 }
-#shareDlg::backdrop { background: rgba(0, 0, 0, .5); }
-#shareDlg h2 { font-size: 16px; margin: 0 0 8px; }
-#shareDlg form, #shareDlg > div { display: grid; gap: 10px; }
-#shareDlg p { margin: 0; }
+#shareDlg::backdrop, #bundleDlg::backdrop { background: rgba(0, 0, 0, .5); }
+#shareDlg h2, #bundleDlg h2 { font-size: 16px; margin: 0 0 8px; }
+#shareDlg form, #shareDlg > div, #bundleDlg form, #bundleDlg > div { display: grid; gap: 10px; }
+#shareDlg p, #bundleDlg p { margin: 0; }
 fieldset.share label.check input { flex: none; }
 
 #frameNotice { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; padding: 8px 14px; background: var(--warn); color: var(--on-accent); }
 #frameNotice a { color: var(--on-accent); font-weight: 600; }
 body.framed.ro { grid-template-rows: auto auto auto 1fr; }
 fieldset.share[disabled] { opacity: .55; }
-#shReplaces { font-weight: 600; }
+#shReplaces, #bdReplaces { font-weight: 600; }
+#bdSkipped { margin: 0; padding-left: 18px; max-height: 140px; overflow-y: auto; overflow-wrap: anywhere; }
+#bundleDlg label.check { display: flex; gap: 6px; align-items: center; }
 .restore { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; display: grid; gap: 8px; background: var(--tag); }
 .restore .hint { margin: 0; }

@@ -58,7 +58,7 @@
 </div>
 
 <div id="roBanner" role="region" aria-label="View-only shared map" hidden>
-  <span id="roText"><strong>View-only.</strong> You are looking at a shared map. Nothing here is saved, and your own map is untouched.</span>
+  <span id="roText"><strong>View-only.</strong> You are looking at a shared map. Nothing here is saved, and your own map is untouched. Floor plans are not included in links; share a bundle file instead.</span>
   <button id="roReturn" class="primary" type="button">Return to my map</button>
   <button id="roImport" type="button" aria-describedby="roImportNote">Import as my copy</button>
   <span id="roImportNote" class="ro-note"><strong id="roReplaces"></strong> A copy is kept so you can restore it (Import and export panel); Undo is also available for 15 seconds.</span>
@@ -182,7 +182,8 @@
             <button id="restoreDiscard" type="button">Discard backup</button>
           </div>
         </div>
-        <label class="f">Import JSON or CSV <input id="importFile" type="file" accept=".json,.csv,text/csv,application/json"></label>
+        <label class="f">Import JSON, bundle or CSV <input id="importFile" type="file" accept=".json,.csv,text/csv,application/json" aria-describedby="importHint"></label>
+        <p class="hint" id="importHint">A floor-plan bundle (see below) is recognised automatically; encrypted ones ask for the passphrase.</p>
         <div class="actions">
           <button id="exJson">Export JSON</button>
           <button id="exLinks">Export links CSV</button>
@@ -209,7 +210,7 @@
           <p class="hint share-warn"><strong>Anyone who has the link can read this map</strong> unless you set a passphrase. A link can't be revoked or made to expire. The map is packed into the part of the link after the <code>#</code>, which browsers don't send to any server, but chat and email apps, browser history and anyone you forward the link to can still see it.</p>
           <label class="check"><input type="checkbox" id="sh_noip"> Omit IP addresses (management IPs, and addresses written in names, ports and notes)</label>
           <label class="check"><input type="checkbox" id="sh_nonotes"> Omit notes (device and link notes)</label>
-          <p class="hint">Floor plans are always left out of share links.</p>
+          <p class="hint">Floor plans are not included in links; share a bundle file instead (Floor-plan bundle, below).</p>
           <label class="f">Passphrase (optional, at least 12 characters)
             <input type="password" id="sh_pass" autocomplete="new-password" aria-describedby="sh_passHint" spellcheck="false">
           </label>
@@ -224,6 +225,23 @@
           </label>
           <div class="actions"><button id="sh_copy" type="button" disabled>Copy link</button></div>
           <div class="msg" id="sh_len" role="status" aria-live="polite"></div>
+        </fieldset>
+
+        <fieldset class="share" id="bundleBox">
+          <legend>Floor-plan bundle</legend>
+          <p class="hint">One <code>.json</code> file with the map <strong>and</strong> its floor plans (images, position, size, opacity and order), for moving everything to another computer or sending it to a colleague. Open it with <strong>Import JSON, bundle or CSV</strong> above. Plain Export JSON also carries floor plans, but has no passphrase option, redaction or size checks.</p>
+          <label class="check"><input type="checkbox" id="bn_plans" checked> Include floor plans</label>
+          <label class="check"><input type="checkbox" id="bn_noip"> Omit IP addresses (management IPs, and addresses written in names, ports and notes)</label>
+          <label class="check"><input type="checkbox" id="bn_nonotes"> Omit notes (device and link notes)</label>
+          <label class="f">Passphrase (optional, at least 12 characters)
+            <input type="password" id="bn_pass" autocomplete="new-password" aria-describedby="bn_passHint" spellcheck="false">
+          </label>
+          <div class="actions">
+            <button id="bn_gen" type="button">Generate passphrase</button>
+            <label class="ctl"><input type="checkbox" id="bn_show"> Show passphrase</label>
+          </div>
+          <p class="hint" id="bn_passHint">Encrypts the whole bundle in this browser (AES-GCM, key from PBKDF2-SHA256). Without the passphrase the file can't be opened, and it can't be recovered if lost. Use at least 12 characters, ideally the generated one, and send it by a different route than the file. Plain bundles are readable by anyone who has the file.</p>
+          <div class="actions"><button class="primary" id="bn_export" type="button">Export bundle</button></div>
         </fieldset>
 
         <div class="msg" id="data_msg" role="status"></div>
@@ -260,6 +278,35 @@
   <div id="shError" hidden>
     <p id="shErrText" class="msg err" role="alert"></p>
     <div class="actions"><button type="button" id="shClose" class="primary">Close</button></div>
+  </div>
+</dialog>
+
+<dialog id="bundleDlg" aria-labelledby="bundleDlgTitle">
+  <h2 id="bundleDlgTitle">Floor-plan bundle</h2>
+  <p id="bdBusy" role="status" hidden></p>
+  <form id="bdPassForm" hidden>
+    <p>This bundle is protected by a passphrase. It is unlocked in your browser; the passphrase is not sent anywhere.</p>
+    <label class="f">Passphrase <input type="password" id="bdPass" autocomplete="off" spellcheck="false" aria-describedby="bdPassErr"></label>
+    <p id="bdPassErr" class="msg err" role="alert"></p>
+    <div class="actions">
+      <button class="primary" type="submit" id="bdUnlock">Unlock</button>
+      <button type="button" id="bdPassCancel">Cancel</button>
+    </div>
+  </form>
+  <div id="bdChoose" hidden>
+    <p id="bdSummary"></p>
+    <label class="check" id="bdPlansWrap"><input type="checkbox" id="bdPlans" checked> Import floor plans</label>
+    <p id="bdReplaces" class="msg warnline" role="status"></p>
+    <ul id="bdSkipped" class="msg warn" hidden></ul>
+    <p class="hint">A copy of your current map is kept so you can restore it from the Import and export panel, and Undo works for 15 seconds.</p>
+    <div class="actions">
+      <button class="primary" type="button" id="bdImport">Replace my map</button>
+      <button type="button" id="bdCancel">Cancel</button>
+    </div>
+  </div>
+  <div id="bdError" hidden>
+    <p id="bdErrText" class="msg err" role="alert"></p>
+    <div class="actions"><button type="button" id="bdClose" class="primary">Close</button></div>
   </div>
 </dialog>
 

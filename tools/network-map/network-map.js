@@ -223,7 +223,7 @@ let loadSavedError = "";
    with its floor-plan metadata (not the images, which live in IndexedDB), to BACKUP_KEY. It is kept until it is
    discarded, used, or replaced by the next backup. */
 const BACKUP_KEY = STORE_KEY + ":before-import";
-const BACKUP_WHY = { "shared map import": "shared map import", "JSON import": "JSON import", restore: "restore" };
+const BACKUP_WHY = { "shared map import": "shared map import", "JSON import": "JSON import", "bundle import": "bundle import", restore: "restore" };
 function savedMapForBackup() {
   if (!ro) { try { savePositions(); } catch {} if (saveTimer) saveNow(); }   // persist a pending edit first
   let raw = null;
@@ -1437,12 +1437,15 @@ $("exLegend").onchange = () => { ui.exportLegend = $("exLegend").checked; setDir
 
 $("importFile").onchange = async e => {
   const file = e.target.files[0];
-  if (!file || ro || framed) return;
-  const text = await file.text();
   e.target.value = "";
+  if (!file || ro || framed) return;
   try {
+    if (file.size > BUNDLE.MAX_FILE) throw new Error("The file is " + fmtBytes(file.size) + ", over the " + fmtBytes(BUNDLE.MAX_FILE) + " limit, so it was refused.");
+    const text = await file.text();
     if (/\.json$/i.test(file.name) || text.trim().startsWith("{")) {
-      const rawData = JSON.parse(text);
+      let rawData;
+      try { rawData = JSON.parse(text); } catch { throw new Error("This file isn't valid JSON. It may be cut off or damaged."); }
+      if (rawData && typeof rawData === "object" && rawData.format === BUNDLE.FORMAT) { openBundle(rawData); return; }   // floor-plan bundle: has its own dialog
       const data = normalizeState(rawData);
       if (!data) throw new Error("The JSON needs devices and links arrays.");
       if (framed) return;
@@ -1601,7 +1604,17 @@ const idb = (() => {
     get: k => tx("readonly", st => st.get(k)),
     put: (k, v) => tx("readwrite", st => st.put(v, k)),
     del: k => tx("readwrite", st => st.delete(k)),
-    clear: () => tx("readwrite", st => st.clear())
+    clear: () => tx("readwrite", st => st.clear()),
+    /* One transaction: store every image in `put` (Map id -> data URL) and delete every other key except those in `keep`.
+       If anything fails the transaction aborts and the store is left exactly as it was. */
+    replaceAll: (put, keep) => tx("readwrite", st => {
+      const req = st.getAllKeys();
+      req.onsuccess = () => {
+        req.result.forEach(k => { if (!keep.has(k) && !put.has(k)) st.delete(k); });
+        put.forEach((v, k) => st.put(v, k));
+      };
+      return req;
+    })
   };
 })();
 
@@ -1921,9 +1934,9 @@ async function pump(bytes, transform, cap) {
   chunks.forEach(c => { out.set(c, o); o += c.length; });
   return out;
 }
-async function deriveKey(pass, salt) {
+async function deriveKey(pass, salt, iterations) {
   const km = await crypto.subtle.importKey("raw", new TextEncoder().encode(pass.normalize("NFC")), "PBKDF2", false, ["deriveKey"]);
-  return crypto.subtle.deriveKey({ name: "PBKDF2", salt, iterations: SHARE.PBKDF2, hash: "SHA-256" }, km, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+  return crypto.subtle.deriveKey({ name: "PBKDF2", salt, iterations: iterations || SHARE.PBKDF2, hash: "SHA-256" }, km, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
 }
 async function encryptBytes(plain, pass) {
   const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
@@ -2255,6 +2268,322 @@ $("restoreDiscard").onclick = () => {
 };
 $("roReturn").onclick = () => { leaveReadOnly(); };
 $("roImport").onclick = () => { if (ro) importSharedCopy(JSON.parse(JSON.stringify({ devices: state.devices, links: state.links }))); };
+/* ---------- Floor-plan bundle ----------
+   One .json file with the map and its floor plans:
+     { format: "network-map-bundle", version: 1, created, map: { version: 1, devices, links }, plans: [{ id, name, x, y, w, h, scale, opacity, visible, image }] }
+   `map` has the shape of Export JSON (without plans), `plans` is in drawing order (first = bottom), `image` is the stored plan image
+   (a PNG/JPEG/WebP/GIF data URL, already downscaled to 2000 px). With a passphrase the whole object above is encrypted:
+     { format, version: 1, encrypted: true, kdf: { name: "PBKDF2", hash: "SHA-256", iterations, salt }, cipher: "AES-GCM", iv, data }
+   (salt, iv and data are standard base64; the AES-GCM additional data is "network-map bundle v1").
+   Export JSON itself already carries plans: { version: 1, devices, links, plans: [{ id, name, x, y, w, h, scale, opacity, visible, image }] }
+   with no size limits, redaction or encryption; its import still works as before. */
+const BUNDLE = { FORMAT: "network-map-bundle", VERSION: 1, MAX_FILE: 64 * 1048576, WARN_BYTES: 25 * 1048576, MAX_PLANS: 20,
+  MAX_IMG_B64: 12 * 1048576, MAX_DIM: 8000, MIN_ITER: SHARE.PBKDF2, MAX_ITER: 5000000, IMG_TIMEOUT: 20000 };
+const BUNDLE_AAD = new TextEncoder().encode("network-map bundle v1");
+class BundleError extends Error {}
+class BundleWrongPass extends BundleError {}
+function fmtBytes(n) { return n < 1048576 ? Math.max(1, Math.round(n / 1024)) + " KB" : (n / 1048576).toFixed(1) + " MB"; }
+function toB64(bytes) {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+function fromB64(t, what) {
+  if (typeof t !== "string" || t.length % 4 || !/^[A-Za-z0-9+\/]*={0,2}$/.test(t)) throw new BundleError("The bundle is damaged (" + what + " is not valid base64).");
+  const bin = atob(t), out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+/* --- Export --- */
+function buildBundle(o) {
+  savePositions();
+  const doc = (o.noIp || o.noNotes) ? shareDocument(o) : { devices: state.devices, links: state.links };
+  const scrub = v => o.noIp ? String(v).replace(IPV4_RE, "[ip]").replace(IPV6_RE, "[ip]") : v;
+  const out = [], missing = [];
+  if (o.plans) plans.forEach(p => {
+    const image = planImgs.get(p.id);
+    if (typeof image !== "string" || image.length > BUNDLE.MAX_IMG_B64 * 2 || !IMG_RE.test(image)) { missing.push(p.name); return; }
+    out.push({ id: p.id, name: scrub(p.name), x: p.x, y: p.y, w: p.w, h: p.h, scale: p.scale, opacity: p.opacity, visible: p.visible !== false, image });
+  });
+  return { env: { format: BUNDLE.FORMAT, version: BUNDLE.VERSION, created: new Date().toISOString(),
+    map: { version: 1, devices: doc.devices, links: doc.links }, plans: out }, missing };
+}
+async function bundleEncrypt(plain, pass) {
+  const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await deriveKey(pass, salt, SHARE.PBKDF2);
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: BUNDLE_AAD }, key, plain));
+  return { format: BUNDLE.FORMAT, version: BUNDLE.VERSION, encrypted: true,
+    kdf: { name: "PBKDF2", hash: "SHA-256", iterations: SHARE.PBKDF2, salt: toB64(salt) }, cipher: "AES-GCM", iv: toB64(iv), data: toB64(ct) };
+}
+(() => {
+  if (!canCrypt) {
+    $("bn_pass").disabled = $("bn_gen").disabled = $("bn_show").disabled = true;
+    $("bn_passHint").textContent = "Passphrase protection needs a secure page (https or localhost). This page is open from " +
+      (location.protocol === "file:" ? "a file" : "an insecure address") + ", so bundles can't be encrypted here. Bundles made without a passphrase are readable by anyone who has the file.";
+  }
+  if (framed) $("bundleBox").disabled = true;
+  $("bn_show").onchange = () => { $("bn_pass").type = $("bn_show").checked ? "text" : "password"; };
+  $("bn_gen").onclick = () => {
+    if (!canCrypt) return;
+    $("bn_pass").value = generatePassphrase();
+    $("bn_show").checked = true; $("bn_pass").type = "text";
+    msg("data_msg", "Passphrase generated (" + PASS_WORDS + " random words, about " + PASS_WORDS * 8 + " bits). Copy it now and send it by a different route than the file. It can't be recovered if lost.");
+    $("bn_pass").focus(); $("bn_pass").select();
+  };
+  $("bn_export").onclick = async () => {
+    const btn = $("bn_export");
+    if (btn.disabled || framed) return;
+    btn.disabled = true;
+    try {
+      const pass = canCrypt ? $("bn_pass").value : "";
+      if (pass && [...pass].length < SHARE.MIN_PASS) {
+        msg("data_msg", "Bundle not created: use a passphrase of at least " + SHARE.MIN_PASS + " characters, or press Generate passphrase.", true);
+        $("bn_pass").focus(); return;
+      }
+      msg("data_msg", pass ? "Encrypting in your browser. This takes a moment..." : "Creating bundle...");
+      await new Promise(r => setTimeout(r, 30));   // let the message paint before the heavy work
+      const o = { noIp: $("bn_noip").checked, noNotes: $("bn_nonotes").checked, plans: $("bn_plans").checked };
+      const { env, missing } = buildBundle(o);
+      let text = JSON.stringify(env);
+      if (pass) text = JSON.stringify(await bundleEncrypt(new TextEncoder().encode(text), pass));
+      const blob = new Blob([text], { type: "application/json" });
+      download(`network-map-bundle-${pass ? "encrypted-" : ""}${stamp()}.json`, blob, "application/json");
+      const big = blob.size > BUNDLE.WARN_BYTES;
+      msg("data_msg", "Exported " + (pass ? "encrypted " : "") + "bundle (" + fmtBytes(blob.size) + "): " + plural(env.map.devices.length, "device") + ", " +
+        plural(env.map.links.length, "link") + ", " + plural(env.plans.length, "floor plan") + "." +
+        (!o.plans && plans.length ? " Floor plans were not included, as you chose." : "") +
+        (o.noIp ? " IP addresses were omitted (best effort: check the result)." : "") + (o.noNotes ? " Notes were omitted." : "") +
+        (missing.length ? " NOT included because their image is missing in this browser: " + missing.join(", ") + "." : "") +
+        (big ? " This file is large (over " + fmtBytes(BUNDLE.WARN_BYTES) + "): email and chat services may refuse it. Remove floor plans you don't need, or use a file-sharing service." : ""),
+        big || missing.length > 0);
+    } catch (err) {
+      msg("data_msg", "Bundle export failed: " + ((err && err.message) || err), true);
+    } finally { btn.disabled = false; }
+  };
+})();
+
+/* --- Import: everything is validated before anything is touched --- */
+function sniffImage(b) {   // magic bytes and, where cheap, the pixel size, read from the header without decoding the image
+  const u16 = i => b[i] | (b[i + 1] << 8);
+  if (b.length > 24 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4E && b[3] === 0x47) {
+    const dv = new DataView(b.buffer, b.byteOffset, b.length); return { type: "png", w: dv.getUint32(16), h: dv.getUint32(20) };
+  }
+  if (b.length > 10 && b[0] === 0xFF && b[1] === 0xD8 && b[2] === 0xFF) {
+    for (let i = 2; i + 9 < b.length;) {
+      if (b[i] !== 0xFF) { i++; continue; }
+      const m = b[i + 1];
+      if (m === 0xFF) { i++; continue; }
+      if (m === 0xD8 || m === 0x01 || (m >= 0xD0 && m <= 0xD7)) { i += 2; continue; }
+      if (m >= 0xC0 && m <= 0xCF && m !== 0xC4 && m !== 0xC8 && m !== 0xCC) return { type: "jpeg", h: (b[i + 5] << 8) | b[i + 6], w: (b[i + 7] << 8) | b[i + 8] };
+      i += 2 + ((b[i + 2] << 8) | b[i + 3]);
+    }
+    return { type: "jpeg", w: 0, h: 0 };
+  }
+  if (b.length > 10 && b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38) return { type: "gif", w: u16(6), h: u16(8) };
+  if (b.length > 30 && b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) {
+    const k = String.fromCharCode(b[12], b[13], b[14], b[15]);
+    if (k === "VP8X") return { type: "webp", w: 1 + (b[24] | (b[25] << 8) | (b[26] << 16)), h: 1 + (b[27] | (b[28] << 8) | (b[29] << 16)) };
+    if (k === "VP8 ") return { type: "webp", w: u16(26) & 0x3fff, h: u16(28) & 0x3fff };
+    if (k === "VP8L") return { type: "webp", w: 1 + (((b[22] & 0x3f) << 8) | b[21]), h: 1 + (((b[24] & 0xf) << 10) | (b[23] << 2) | ((b[22] & 0xc0) >> 6)) };
+    return { type: "webp", w: 0, h: 0 };
+  }
+  return null;
+}
+function decodeImage(src) {   // decode in an <img> (onload/onerror, with a timeout); the element is never added to the page
+  return new Promise((res, rej) => {
+    const img = new Image();
+    const t = setTimeout(() => { img.onload = img.onerror = null; img.src = ""; rej(new Error("timeout")); }, BUNDLE.IMG_TIMEOUT);
+    img.onload = () => { clearTimeout(t); res({ w: img.naturalWidth, h: img.naturalHeight }); };
+    img.onerror = () => { clearTimeout(t); rej(new Error("decode")); };
+    img.src = src;
+  });
+}
+/* Returns { meta, image } or throws a short reason (a string) why this plan can't be imported. */
+async function checkPlan(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw "not a floor plan entry";
+  const img = raw.image;
+  if (typeof img !== "string" || !img) throw "no image";
+  if (img.length > BUNDLE.MAX_IMG_B64) throw "image is larger than " + fmtBytes(BUNDLE.MAX_IMG_B64);
+  if (!IMG_RE.test(img)) throw "image is not a PNG, JPEG, WebP or GIF data URL";
+  const mime = /^data:image\/(\w+);/.exec(img)[1];
+  let bytes;
+  try { bytes = fromB64(img.slice(img.indexOf(",") + 1), "image"); } catch { throw "image data is damaged"; }
+  const sn = sniffImage(bytes);
+  if (!sn || sn.type !== mime) throw "image bytes don't match their " + mime.toUpperCase() + " label";
+  if (sn.w > BUNDLE.MAX_DIM || sn.h > BUNDLE.MAX_DIM) throw "image is " + sn.w + " x " + sn.h + " px, over the " + BUNDLE.MAX_DIM + " px limit";
+  let dim;
+  try { dim = await decodeImage(img); } catch (e) { throw e && e.message === "timeout" ? "image took too long to decode" : "image can't be decoded"; }
+  if (!dim.w || !dim.h || dim.w > BUNDLE.MAX_DIM || dim.h > BUNDLE.MAX_DIM) throw "image is " + dim.w + " x " + dim.h + " px, over the " + BUNDLE.MAX_DIM + " px limit";
+  const meta = normalizePlan(raw, { requireImage: true });
+  if (!meta) throw "not a valid floor plan";
+  meta.w = dim.w; meta.h = dim.h;   // the image decides its own size; position, scale and opacity come from the file
+  return meta;
+}
+/* b: the (decrypted) bundle object. Returns validated data; throws BundleError for anything that makes the whole bundle unusable. */
+async function checkBundle(b, progress, stale) {
+  if (!b || typeof b !== "object" || Array.isArray(b) || b.format !== BUNDLE.FORMAT) throw new BundleError("This file isn't a network map bundle.");
+  if (b.version !== BUNDLE.VERSION) throw new BundleError("This bundle uses a newer or unknown format version (" + String(b.version).slice(0, 20) + "). Reload the page to get the latest version of this tool, or ask for a new export.");
+  if (b.encrypted) throw new BundleError("The bundle inside the encrypted data is itself marked encrypted, so it was refused.");
+  const m = b.map;
+  if (!m || typeof m !== "object" || !Array.isArray(m.devices) || !Array.isArray(m.links)) throw new BundleError("The bundle has no map (devices and links lists).");
+  const big = () => new BundleError("The bundle's map is larger than this tool accepts (" + nfmt(SHARE.MAX_DEVICES) + " devices, " + nfmt(SHARE.MAX_LINKS) + " links).");
+  if (m.devices.length > SHARE.MAX_DEVICES || m.links.length > SHARE.MAX_LINKS) throw big();
+  const rawPlans = b.plans === undefined ? [] : b.plans;
+  if (!Array.isArray(rawPlans)) throw new BundleError("The bundle's floor plans are not a list.");
+  if (rawPlans.length > BUNDLE.MAX_PLANS) throw new BundleError("The bundle holds " + nfmt(rawPlans.length) + " floor plans; this tool accepts at most " + BUNDLE.MAX_PLANS + " per bundle, so it was refused. Nothing was changed.");
+  const st = normalizeState({ devices: m.devices, links: m.links });
+  if (!st) throw new BundleError("The bundle has no readable map.");
+  if (st.devices.length > SHARE.MAX_DEVICES) throw big();   // links naming unknown devices add devices
+  if (!st.devices.length && !st.links.length && !rawPlans.length) throw new BundleError("The bundle is empty.");
+  const good = [], skipped = [];
+  for (let i = 0; i < rawPlans.length; i++) {
+    if (stale()) return null;
+    const r = rawPlans[i];
+    const name = ((r && typeof r === "object" && str(r.name)) || "Floor plan " + (i + 1)).slice(0, 60);
+    progress("Checking floor plan " + (i + 1) + " of " + rawPlans.length + "...");
+    try { good.push({ meta: await checkPlan(r), image: r.image }); }
+    catch (why) { skipped.push({ name, why: typeof why === "string" ? why : "can't be read" }); }
+  }
+  if (stale()) return null;
+  const created = new Date(b.created);
+  return { state: { devices: st.devices, links: st.links }, plans: good, skipped, created: Number.isNaN(created.getTime()) ? null : created, offered: rawPlans.length };
+}
+
+/* --- Import dialog --- */
+const bdlg = $("bundleDlg");
+let bdSeq = 0, bdPending = null, bdData = null;
+const bdStale = seq => () => seq !== bdSeq;
+function bdShow(part, text) {
+  ["bdBusy", "bdPassForm", "bdChoose", "bdError"].forEach(id => { $(id).hidden = id !== part; });
+  if (part === "bdBusy") $("bdBusy").textContent = text || "";
+  if (!bdlg.open) { try { bdlg.showModal(); } catch { bdlg.setAttribute("open", ""); } }
+}
+function bdError(err) {
+  const text = err instanceof BundleError ? err.message : "The bundle couldn't be read. It may be damaged or cut off.";
+  $("bdErrText").textContent = text;
+  status("Bundle not imported: " + text, true);
+  bdPending = bdData = null;
+  bdShow("bdError");
+  $("bdClose").focus();
+}
+function bdClose() {
+  bdSeq++; bdPending = bdData = null;
+  $("bdPass").value = "";
+  if (bdlg.open) { try { bdlg.close(); } catch { bdlg.removeAttribute("open"); } }
+}
+function bdUpdateReplaces() {
+  const withPlans = bdData && bdData.plans.length && $("bdPlans").checked;
+  $("bdReplaces").textContent = withPlans
+    ? "Replaces your map (" + mySummary() + ", " + plural(plans.length, "floor plan") + ")."
+    : "Replaces your map (" + mySummary() + "). Your " + plural(plans.length, "floor plan") + (plans.length === 1 ? " is" : " are") + " kept.";
+}
+function bdChoice(d) {
+  bdData = d;
+  $("bdSummary").textContent = "Bundle" + (d.created ? " made " + d.created.toLocaleDateString() : "") + ": " + plural(d.state.devices.length, "device") + ", " +
+    plural(d.state.links.length, "link") + ", " + plural(d.plans.length, "floor plan") + (d.skipped.length ? " (" + d.skipped.length + " of " + d.offered + " can't be imported)" : "") + ".";
+  $("bdPlansWrap").hidden = !d.plans.length; $("bdPlans").checked = true;
+  const ul = $("bdSkipped"); ul.textContent = "";
+  d.skipped.forEach(s => { const li = document.createElement("li"); li.textContent = 'Skipped "' + s.name + '": ' + s.why + "."; ul.appendChild(li); });
+  ul.hidden = !d.skipped.length;
+  bdUpdateReplaces();
+  bdShow("bdChoose");
+  $("bdImport").focus();
+}
+$("bdPlans").onchange = bdUpdateReplaces;
+async function bdPrepare(inner, seq) {
+  const data = await checkBundle(inner, t => { if (seq === bdSeq) bdShow("bdBusy", t); }, bdStale(seq));
+  if (data && seq === bdSeq) bdChoice(data);
+}
+async function openBundle(env) {
+  if (framed || ro) return;   // never show the import dialog inside someone else's page, never replace a shared map being viewed
+  const seq = ++bdSeq;
+  bdPending = bdData = null;
+  try {
+    bdShow("bdBusy", "Reading the bundle...");
+    if (env.encrypted === true) {
+      if (env.version !== BUNDLE.VERSION) throw new BundleError("This bundle uses a newer or unknown format version. Reload the page to get the latest version of this tool, or ask for a new export.");
+      const k = env.kdf;
+      if (!k || typeof k !== "object" || k.name !== "PBKDF2" || k.hash !== "SHA-256" || env.cipher !== "AES-GCM") throw new BundleError("This bundle is encrypted in a way this tool doesn't support.");
+      if (!Number.isInteger(k.iterations) || k.iterations < BUNDLE.MIN_ITER || k.iterations > BUNDLE.MAX_ITER) throw new BundleError("The bundle's encryption settings are outside what this tool accepts (" + nfmt(BUNDLE.MIN_ITER) + " to " + nfmt(BUNDLE.MAX_ITER) + " PBKDF2 iterations), so it was refused.");
+      const salt = fromB64(k.salt, "salt"), iv = fromB64(env.iv, "iv");
+      if (salt.length < 16 || salt.length > 64 || iv.length !== 12 || typeof env.data !== "string" || env.data.length < 24) throw new BundleError("The bundle's encryption data is damaged or cut off.");
+      if (!canCrypt) throw new BundleError("This bundle is passphrase-protected, and unlocking it needs a secure page (https or localhost) where the browser's crypto functions are available. Open the https version of this page and import it again.");
+      bdPending = { salt, iv, iterations: k.iterations, data: env.data };
+      $("bdPassErr").textContent = "";
+      bdShow("bdPassForm");
+      $("bdPass").focus();
+      return;
+    }
+    await bdPrepare(env, seq);
+  } catch (err) { if (seq === bdSeq) bdError(err); }
+}
+$("bdPassForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const seq = bdSeq, pass = $("bdPass").value, p = bdPending;
+  if (!p) return;
+  if (!pass) { $("bdPassErr").textContent = "Enter the passphrase."; $("bdPass").focus(); return; }
+  $("bdUnlock").disabled = true; $("bdPassErr").textContent = ""; $("bdUnlock").textContent = "Unlocking...";
+  try {
+    await new Promise(r => setTimeout(r, 30));
+    const key = await deriveKey(pass, p.salt, p.iterations);
+    let plain;
+    try { plain = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: p.iv, additionalData: BUNDLE_AAD }, key, fromB64(p.data, "data"))); }
+    catch (err) { if (err instanceof BundleError) throw err; throw new BundleWrongPass("That passphrase didn't unlock the bundle. Check it and try again (the file may also be damaged)."); }
+    let inner;
+    try { inner = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(plain)); } catch { throw new BundleError("The bundle unlocked but its contents aren't readable. The file may be damaged."); }
+    if (seq !== bdSeq) return;
+    $("bdPass").value = "";
+    await bdPrepare(inner, seq);
+  } catch (err) {
+    if (seq !== bdSeq) return;
+    if (err instanceof BundleWrongPass) { $("bdPassErr").textContent = err.message; $("bdPass").select(); $("bdPass").focus(); }
+    else bdError(err);
+  } finally { $("bdUnlock").disabled = false; $("bdUnlock").textContent = "Unlock"; }
+});
+$("bdPassCancel").onclick = bdClose;
+$("bdCancel").onclick = bdClose;
+$("bdClose").onclick = bdClose;
+bdlg.addEventListener("cancel", () => { bdSeq++; bdPending = bdData = null; $("bdPass").value = ""; });
+
+/* Replace the map. Order matters: backup, then the floor-plan images in ONE IndexedDB transaction, and only when that succeeded the
+   undo snapshot and the in-memory swap. A failure before the swap leaves the map and plans as they were.
+   Plans get fresh ids (no clash with existing ones), and the images of the plans being replaced stay in IndexedDB, so the backup
+   (which holds plan metadata only) and Undo can still find them. Images of older plans are cleaned up. */
+async function applyBundle() {
+  const d = bdData;
+  if (!d || framed || ro) return;
+  const withPlans = d.plans.length > 0 && $("bdPlans").checked;
+  const btns = [$("bdImport"), $("bdCancel")];
+  btns.forEach(b => { b.disabled = true; });
+  try {
+    if (!backupBeforeReplace("bundle import")) return;
+    let metas = [], imgs = new Map();
+    if (withPlans) {
+      const t = Date.now().toString(36), r = Math.random().toString(36).slice(2, 6);
+      d.plans.forEach((p, i) => { const id = "P" + t + r + i.toString(36); metas.push({ ...p.meta, id }); imgs.set(id, p.image); });
+      try { await idb.replaceAll(imgs, new Set(plans.map(p => p.id))); }
+      catch { throw new BundleError("The floor plan images couldn't be stored in this browser (storage may be full or blocked). Your map and floor plans were not changed. Try importing again with \"Import floor plans\" unticked."); }
+    }
+    takeSnapshot("bundle import");
+    stopPlanEdit();
+    state = { devices: d.state.devices, links: d.state.links };
+    if (withPlans) { plans = metas; planImgs.clear(); imgs.forEach((v, k) => planImgs.set(k, v)); }
+    focusNode = null; saveBlocked = false;
+    reconcileForms(); renderPlans(); render({ fit: true }); clearSelection();
+    setDirty(); saveNow(); showRestoreBox();
+    bdClose();
+    msg("data_msg", "Imported the bundle: " + plural(state.devices.length, "device") + ", " + plural(state.links.length, "link") + ", " + plural(withPlans ? plans.length : 0, "floor plan") + "." +
+      (d.skipped.length ? " " + d.skipped.length + " floor plan" + (d.skipped.length === 1 ? " was" : "s were") + " skipped (" + d.skipped.map(s => s.name + ": " + s.why).join("; ") + ")." : "") +
+      (!withPlans ? " Your own floor plans were kept." : "") +
+      " Your previous map is backed up (Import and export > Restore map from before last import), and Undo restores it for 15 seconds.", d.skipped.length > 0);
+    $("importFile").focus();
+  } catch (err) {
+    bdError(err instanceof BundleError ? err : new BundleError("Couldn't import the bundle: " + ((err && err.message) || err)));
+  } finally { btns.forEach(b => { b.disabled = false; }); }
+}
+$("bdImport").onclick = applyBundle;
+
 window.addEventListener("hashchange", () => {
   if (framed) return;
   const p = takeShareHash();
