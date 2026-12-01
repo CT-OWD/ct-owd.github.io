@@ -63,7 +63,6 @@ button.danger { color: var(--down); }
 .status-seg button[data-st="unknown"][aria-pressed="true"] { background: var(--warn); color: #fff; }
 label.check { display: flex; align-items: center; gap: 8px; font-size: 13px; }
 .outage-list { display: grid; gap: 2px; font-size: 13px; }
-.outage-list a { color: inherit; cursor: pointer; text-decoration: underline; text-decoration-color: var(--line); }
 h3.sub { font-size: 13px; margin: 6px 0 2px; color: var(--muted); font-weight: 600; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
@@ -144,7 +143,7 @@ h2.sel { font-size: 17px; margin: 0; overflow-wrap: anywhere; }
 table { border-collapse: collapse; width: 100%; font-size: 12.5px; }
 th, td { text-align: left; padding: 4px 6px 4px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
 th { color: var(--muted); font-weight: 600; }
-td a, .issue a { color: inherit; text-decoration: underline; text-decoration-color: var(--line); cursor: pointer; }
+tbody th { color: inherit; font-weight: 400; }
 .port { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .issue { font-size: 13px; padding: 6px 0; border-bottom: 1px solid var(--line); }
 .badge {
@@ -160,10 +159,24 @@ td a, .issue a { color: inherit; text-decoration: underline; text-decoration-col
   #stage { height: 65vh; }
   aside { border-left: 0; border-top: 1px solid var(--line); }
 }
+
+/* a11y additions */
+button.linklike {
+  background: none; border: 0; border-radius: 2px; padding: 0; margin: 0; font: inherit; color: inherit;
+  text-align: left; cursor: pointer; text-decoration: underline; text-decoration-color: var(--muted); text-underline-offset: 2px;
+}
+button.linklike:hover { border: 0; text-decoration-color: var(--ink); }
+button.linklike:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+h2.sel:focus { outline: none; }
+h2.sel:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#planEdit:focus-visible { outline: 3px solid var(--accent); outline-offset: -3px; }
+.devlist-wrap { max-height: 260px; overflow-y: auto; }
+#devTable th, #devTable td { padding: 4px 8px 4px 0; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 </style>
 </head>
 <body>
-<header>
+<header aria-label="Network map controls">
   <h1>Network map</h1>
   <div class="seg" role="group" aria-label="View">
     <button data-view="physical" aria-pressed="true">Physical</button>
@@ -181,8 +194,8 @@ td a, .issue a { color: inherit; text-decoration: underline; text-decoration-col
       <option value="concentric">Rings by link count</option>
       <option value="grid">Grid</option>
     </select>
-    <button id="relayout">Rearrange</button>
   </label>
+  <button id="relayout">Rearrange</button>
   <label class="ctl"><input id="groupSites" type="checkbox"> Group by site</label>
   <label class="ctl"><input id="showPorts" type="checkbox" checked> Port tags</label>
   <label class="ctl"><input id="showSpeed" type="checkbox"> Speeds</label>
@@ -197,8 +210,8 @@ td a, .issue a { color: inherit; text-decoration: underline; text-decoration-col
 <main>
   <div id="stage">
     <div id="plans" aria-hidden="true"></div>
-    <div id="cy" aria-label="Network diagram"></div>
-    <div id="planEdit" hidden></div>
+    <div id="cy" role="img" aria-label="Network diagram"></div>
+    <div id="planEdit" hidden tabindex="0" role="application" aria-label="Floor plan position. Use arrow keys to move the plan, hold Shift for larger steps. Use the Smaller and Larger buttons to resize."></div>
     <div id="planBar" hidden role="toolbar" aria-label="Adjust floor plan">
       <span id="planBarText"></span>
       <button id="planSmaller" aria-label="Make floor plan smaller">Smaller</button>
@@ -209,10 +222,20 @@ td a, .issue a { color: inherit; text-decoration: underline; text-decoration-col
     <div id="legend"></div>
   </div>
 
-  <aside>
+  <aside aria-label="Details and editing panels">
     <details id="selPanel" open>
       <summary>Selection</summary>
-      <div class="body" id="selBody"><p class="hint">Click a device to see its ports and neighbors, or a link to see both ends. Drag devices to place them; positions are saved in the JSON export.</p></div>
+      <div class="body" id="selBody" aria-live="polite"><p class="hint">Click a device to see its ports and neighbors, or a link to see both ends. Drag devices to place them; positions are saved in the JSON export.</p></div>
+    </details>
+
+    <details id="devListPanel">
+      <summary><span>Devices <span class="badge" id="devListCount">0</span></span></summary>
+      <div class="body">
+        <p class="hint">A list of every device, as an alternative to the diagram. Choose a device to select it.</p>
+        <div class="devlist-wrap"><table id="devTable"><caption class="sr-only">Devices</caption>
+          <thead><tr><th scope="col">Name</th><th scope="col">Type</th><th scope="col">Status</th></tr></thead>
+          <tbody id="devTableBody"></tbody></table></div>
+      </div>
     </details>
 
     <details id="linkPanel" open>
@@ -242,7 +265,7 @@ td a, .issue a { color: inherit; text-decoration: underline; text-decoration-col
           <button class="primary" id="l_save">Save link</button>
           <button id="l_clear">Clear</button>
         </div>
-        <div class="msg" id="l_msg"></div>
+        <div class="msg" id="l_msg" role="status"></div>
       </div>
     </details>
 
@@ -266,7 +289,7 @@ td a, .issue a { color: inherit; text-decoration: underline; text-decoration-col
           <button class="primary" id="d_save">Save device</button>
           <button id="d_clear">Clear</button>
         </div>
-        <div class="msg" id="d_msg"></div>
+        <div class="msg" id="d_msg" role="status"></div>
       </div>
     </details>
 
@@ -285,7 +308,7 @@ td a, .issue a { color: inherit; text-decoration: underline; text-decoration-col
       <div class="body">
         <p class="hint">Import a floor plan or site map (image, or the first page of a PDF), then move and resize it to line up with your devices. Drag devices onto their real locations. You can add several plans and place them side by side.</p>
         <label class="f">Import floor plan <input id="planFile" type="file" accept="image/*,.pdf,application/pdf"></label>
-        <div class="msg" id="plan_msg"></div>
+        <div class="msg" id="plan_msg" role="status"></div>
         <div id="planList" style="display:grid; gap:8px"></div>
       </div>
     </details>
@@ -305,7 +328,7 @@ td a, .issue a { color: inherit; text-decoration: underline; text-decoration-col
         <div class="actions">
           <button id="loadSample">Load sample</button>
         </div>
-        <div class="msg" id="data_msg"></div>
+        <div class="msg" id="data_msg" role="status"></div>
       </div>
     </details>
   </aside>
@@ -471,7 +494,7 @@ const fin = (v, dflt, lo, hi) => {
   if (!Number.isFinite(n)) return dflt;
   return Math.min(hi ?? Infinity, Math.max(lo ?? -Infinity, n));
 };
-const IMG_RE = /^data:image\/(png|jpeg|webp|gif);base64,/;
+const IMG_RE = /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+\/]*={0,2}$/;
 function normalizePlan(raw, opts) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const hasImg = typeof raw.image === "string" && IMG_RE.test(raw.image);
@@ -753,23 +776,26 @@ cy.on("tap", e => {
 function clearSelection() {
   $("selBody").innerHTML = '<p class="hint">Click a device to see its ports and neighbors, or a link to see both ends.</p>';
 }
-function selectDevice(name) {
+function selectDevice(name, opts) {
   const n = cy.getElementById(nid(name));
   cy.$(":selected").unselect();
   if (n.length) { n.select(); cy.animate({ center: { eles: n }, zoom: Math.max(cy.zoom(), 1.1) }, { duration: 250 }); }
-  focusNode = name; applyFocus(); showDevice(name);
+  focusNode = name; applyFocus(); showDevice(name, opts);
 }
-function selectLink(id) {
+function selectLink(id, opts) {
   const l = lnk(id);
   if (!l) return;
   if (ui.view !== "both" && l.layer !== ui.view) setView("both");
   const e = cy.getElementById(eid(id));
   cy.$(":selected").unselect();
   if (e.length) { e.select(); cy.animate({ center: { eles: e } }, { duration: 250 }); }
-  focusNode = null; applyFocus(); showLink(id);
+  focusNode = null; applyFocus(); showLink(id, opts);
 }
 
-function showDevice(name) {
+function focusHeading(opts) {
+  if (opts && opts.focus) { const h = $("selBody").querySelector("h2.sel"); if (h) h.focus(); }
+}
+function showDevice(name, opts) {
   const d = dev(name);
   if (!d) return;
   const rows = state.links.filter(l => l.a === name || l.b === name).map(l => {
@@ -778,7 +804,7 @@ function showDevice(name) {
              nbrPort: local ? l.b_port : l.a_port, l };
   }).sort((x, y) => natural(x.port || "~", y.port || "~"));
   $("selBody").innerHTML = `
-    <h2 class="sel">${esc(d.name)}</h2>
+    <h2 class="sel" tabindex="-1">${esc(d.name)}</h2>
     <div class="seg status-seg" role="group" aria-label="Status">
       ${Object.entries(STATUS).map(([k, v]) => `<button data-st="${k}" aria-pressed="${stOf(d) === k}">${v}</button>`).join("")}
     </div>
@@ -797,14 +823,16 @@ function showDevice(name) {
     ${rows.length ? `<table>
       <thead><tr><th>Port</th><th>Neighbor</th><th>Their port</th><th>Type</th></tr></thead>
       <tbody>${rows.map(r => `<tr>
-        <td class="port"><a data-link="${esc(r.id)}">${esc(r.port || "(none)")}</a></td>
-        <td class="port"><a data-dev="${esc(r.nbr)}">${esc(r.nbr)}</a></td>
+        <td class="port"><button type="button" class="linklike" data-link="${esc(r.id)}">${esc(r.port || "(none)")}</button></td>
+        <td class="port"><button type="button" class="linklike" data-dev="${esc(r.nbr)}">${esc(r.nbr)}</button></td>
         <td class="port">${esc(r.nbrPort || "")}</td>
         <td>${r.l.tentative ? "<strong>Tentative</strong><br>" : ""}${esc((MEDIA[r.l.layer] || {})[r.l.media] || r.l.media)}${r.l.layer === "logical" ? " (logical)" : ""}${r.l.vlans ? "<br>VLAN " + esc(r.l.vlans) : ""}</td>
       </tr>`).join("")}</tbody></table>` : '<p class="hint">No links yet.</p>'}`;
   $("selPanel").open = true;
   $("selBody").querySelectorAll(".status-seg button").forEach(b => b.onclick = () => {
-    d.status = b.dataset.st; setDirty(); render(); showDevice(name);
+    const st = b.dataset.st;
+    d.status = st; setDirty(); render(); showDevice(name);
+    const nb = $("selBody").querySelector(`.status-seg button[data-st="${st}"]`); if (nb) nb.focus();
   });
   $("sel_edit").onclick = () => editDevice(name);
   $("sel_link").onclick = () => { clearLinkForm(); $("l_a").value = name; $("linkPanel").open = true; $("l_a_port").focus(); };
@@ -816,18 +844,19 @@ function showDevice(name) {
     focusNode = null; reconcileForms(); setDirty(); render(); clearSelection();
   };
   wireLinks($("selBody"));
+  focusHeading(opts);
 }
 
-function showLink(id) {
+function showLink(id, opts) {
   const l = lnk(id);
   if (!l) return;
   $("selBody").innerHTML = `
-    <h2 class="sel">${esc(l.a)} to ${esc(l.b)}</h2>
+    <h2 class="sel" tabindex="-1">${esc(l.a)} to ${esc(l.b)}</h2>
     <table>
       <thead><tr><th></th><th>Device</th><th>Port</th></tr></thead>
       <tbody>
-        <tr><td>A</td><td><a data-dev="${esc(l.a)}">${esc(l.a)}</a></td><td class="port">${esc(l.a_port || "(none)")}</td></tr>
-        <tr><td>B</td><td><a data-dev="${esc(l.b)}">${esc(l.b)}</a></td><td class="port">${esc(l.b_port || "(none)")}</td></tr>
+        <tr><td>A</td><td><button type="button" class="linklike" data-dev="${esc(l.a)}">${esc(l.a)}</button></td><td class="port">${esc(l.a_port || "(none)")}</td></tr>
+        <tr><td>B</td><td><button type="button" class="linklike" data-dev="${esc(l.b)}">${esc(l.b)}</button></td><td class="port">${esc(l.b_port || "(none)")}</td></tr>
       </tbody>
     </table>
     <dl class="kv">
@@ -857,11 +886,12 @@ function showLink(id) {
     reconcileForms(); setDirty(); render(); clearSelection();
   };
   wireLinks($("selBody"));
+  focusHeading(opts);
 }
 
 function wireLinks(root) {
-  root.querySelectorAll("a[data-dev]").forEach(a => a.onclick = () => selectDevice(a.dataset.dev));
-  root.querySelectorAll("a[data-link]").forEach(a => a.onclick = () => selectLink(a.dataset.link));
+  root.querySelectorAll("button[data-dev]").forEach(a => a.onclick = () => selectDevice(a.dataset.dev, { focus: true }));
+  root.querySelectorAll("button[data-link]").forEach(a => a.onclick = () => selectLink(a.dataset.link, { focus: true }));
 }
 
 /* ---------- Link form ---------- */
@@ -987,7 +1017,7 @@ $("d_save").onclick = () => {
   if (wasEdit) showDevice(name);
 };
 
-function msg(id, text, err) { $(id).textContent = text; $(id).classList.toggle("err", !!err); }
+function msg(id, text, err) { const el = $(id); el.setAttribute("role", err ? "alert" : "status"); el.textContent = text; el.classList.toggle("err", !!err); }
 
 /* ---------- Issues ---------- */
 function renderIssues() {
@@ -1001,17 +1031,17 @@ function renderIssues() {
       used.get(k).push(l.id);
     });
     if (!l.a_port || !l.b_port)
-      issues.push(`<a data-link="${esc(l.id)}">${esc(l.a)} to ${esc(l.b)}</a> is missing a port on ${!l.a_port && !l.b_port ? "both ends" : "one end"}.`);
+      issues.push(`<button type="button" class="linklike" data-link="${esc(l.id)}">${esc(l.a)} to ${esc(l.b)}</button> is missing a port on ${!l.a_port && !l.b_port ? "both ends" : "one end"}.`);
   });
   used.forEach((ids, k) => {
     if (ids.length < 2) return;
     const [d, p] = k.split("\u0000");
-    issues.push(`<a data-dev="${esc(d)}">${esc(d)}</a> port ${esc(p)} is used by ${ids.length} physical links: ` +
-      ids.map(i => `<a data-link="${esc(i)}">${esc(i)}</a>`).join(", ") + ".");
+    issues.push(`<button type="button" class="linklike" data-dev="${esc(d)}">${esc(d)}</button> port ${esc(p)} is used by ${ids.length} physical links: ` +
+      ids.map(i => `<button type="button" class="linklike" data-link="${esc(i)}">${esc(i)}</button>`).join(", ") + ".");
   });
   const linked = new Set(state.links.flatMap(l => [l.a, l.b]));
   state.devices.filter(d => !linked.has(d.name)).forEach(d =>
-    issues.push(`<a data-dev="${esc(d.name)}">${esc(d.name)}</a> has no links.`));
+    issues.push(`<button type="button" class="linklike" data-dev="${esc(d.name)}">${esc(d.name)}</button> has no links.`));
   $("issueCount").textContent = issues.length;
   $("issueCount").classList.toggle("warn", issues.length > 0);
   $("issueBody").innerHTML = issues.length
@@ -1059,13 +1089,13 @@ function renderOutage() {
   $("outageCount").textContent = n;
   $("outageCount").classList.toggle("down", n > 0);
   const list = (arr, fn) => `<div class="outage-list">${arr.map(fn).join("")}</div>`;
-  const devRow = d => `<div><a data-dev="${esc(d.name)}">${esc(d.name)}</a>${d.site ? ", " + esc(d.site) : ""}</div>`;
+  const devRow = d => `<div><button type="button" class="linklike" data-dev="${esc(d.name)}">${esc(d.name)}</button>${d.site ? ", " + esc(d.site) : ""}</div>`;
   $("outageBody").innerHTML = `
     <p class="hint">Click a device and set its status at the top of the Selection panel. Outage focus in the top bar fades everything except offline and unknown devices and their neighbors.</p>
     <h3 class="sub">Offline (${off.length})</h3>${off.length ? list(off, devRow) : '<p class="hint">None.</p>'}
     <h3 class="sub">Status unknown (${unk.length})</h3>${unk.length ? list(unk, devRow) : '<p class="hint">None.</p>'}
     <h3 class="sub">Tentative links (${tent.length})</h3>${tent.length ? list(tent, l =>
-      `<div><a data-link="${esc(l.id)}">${esc(l.a)} ${esc(l.a_port || "")} to ${esc(l.b)} ${esc(l.b_port || "")}</a></div>`) : '<p class="hint">None.</p>'}
+      `<div><button type="button" class="linklike" data-link="${esc(l.id)}">${esc(l.a)} ${esc(l.a_port || "")} to ${esc(l.b)} ${esc(l.b_port || "")}</button></div>`) : '<p class="hint">None.</p>'}
     <div class="actions">
       <button id="allOnline"${n ? "" : " disabled"}>Mark all devices online</button>
     </div>`;
@@ -1079,8 +1109,21 @@ function renderOutage() {
 function updateCounts() {
   const vis = visibleLinks().length;
   $("counts").textContent = `${state.devices.length} devices, ${vis} of ${state.links.length} links shown`;
+  $("cy").setAttribute("aria-label", `Network diagram: ${state.devices.length} devices, ${vis} of ${state.links.length} links shown. The Devices list in the side panel is a keyboard-accessible alternative.`);
+}
+function renderDeviceList() {
+  const body = $("devTableBody");
+  const ae = document.activeElement;
+  const had = ae && body.contains(ae) ? ae.dataset.dev : null;
+  const sorted = [...state.devices].sort((a, b) => natural(a.name, b.name));
+  body.innerHTML = sorted.map(d => `<tr><th scope="row"><button type="button" class="linklike" data-dev="${esc(d.name)}">${esc(d.name)}</button></th><td>${esc(TYPES[d.type] || d.type)}</td><td>${esc(STATUS[stOf(d)])}</td></tr>`).join("")
+    || '<tr><td colspan="3">No devices.</td></tr>';
+  $("devListCount").textContent = state.devices.length;
+  wireLinks(body);
+  if (had != null) { const b = [...body.querySelectorAll("button[data-dev]")].find(x => x.dataset.dev === had); if (b) b.focus(); }
 }
 function refreshLists() {
+  renderDeviceList();
   $("deviceList").innerHTML = state.devices.map(d => `<option value="${esc(d.name)}">`).join("");
   $("siteList").innerHTML = [...new Set(state.devices.map(d => d.site).filter(Boolean))].map(s => `<option value="${esc(s)}">`).join("");
 }
@@ -1463,8 +1506,24 @@ function syncPlans() {
 cy.on("viewport resize", syncPlans);
 
 function renderPlans() {
-  $("plans").innerHTML = plans.filter(p => planImgs.get(p.id)).map(p =>
-    `<img id="plan-img-${esc(p.id)}" src="${planImgs.get(p.id)}" width="${p.w}" height="${p.h}" alt="" draggable="false">`).join("");
+  const host = $("plans");
+  const want = plans.filter(p => planImgs.get(p.id));
+  const keep = new Set(want.map(p => "plan-img-" + p.id));
+  [...host.children].forEach(el => { if (!keep.has(el.id)) el.remove(); });
+  want.forEach(p => {
+    let img = document.getElementById("plan-img-" + p.id);
+    const src = planImgs.get(p.id);
+    if (!img || img.parentNode !== host) {
+      img = document.createElement("img");
+      img.id = "plan-img-" + p.id; img.alt = ""; img.draggable = false;
+    }
+    if (img.getAttribute("src") !== src) img.src = src;
+    img.width = Number(p.w) || 100; img.height = Number(p.h) || 100;
+    host.appendChild(img);   // keeps DOM order in step with plan order
+  });
+  const ae = document.activeElement;
+  const prevRow = ae && $("planList").contains(ae) && ae.closest(".plan");
+  const prevFocus = prevRow ? { id: prevRow.dataset.id, k: ae.dataset.k, act: ae.dataset.act } : null;
   syncPlans();
   $("planCount").textContent = plans.length;
   $("planList").innerHTML = plans.map(p => `
@@ -1474,7 +1533,7 @@ function renderPlans() {
         <input type="text" data-k="name" value="${esc(p.name)}" aria-label="Floor plan name">
       </div>
       ${planImgs.get(p.id) ? "" : '<p class="msg err">Image not found in this browser. Import it again or load a JSON backup.</p>'}
-      <label class="f">Opacity <input type="range" data-k="opacity" min="0.05" max="1" step="0.05" value="${p.opacity}"></label>
+      <label class="f">Opacity <input type="range" data-k="opacity" min="0.05" max="1" step="0.05" value="${Number(p.opacity) || 0.6}"></label>
       <div class="actions">
         <button data-act="edit">Move and resize</button>
         <button data-act="fit">Zoom to plan</button>
@@ -1504,6 +1563,12 @@ function renderPlans() {
       renderPlans(); setDirty();
     };
   });
+  if (prevFocus) {
+    const row = [...$("planList").querySelectorAll(".plan")].find(r => r.dataset.id === prevFocus.id);
+    const sel = prevFocus.k ? `[data-k="${prevFocus.k}"]` : `[data-act="${prevFocus.act}"]`;
+    const t = row && row.querySelector(sel) || $("planList").querySelector(".plan [data-act]");
+    if (t) t.focus();
+  }
 }
 
 /* Move-and-resize mode: an overlay captures drag and scroll so devices and the map stay put */
@@ -1514,15 +1579,22 @@ function startPlanEdit(id) {
   editingPlan = id;
   $("planEdit").hidden = false;
   $("planBar").hidden = false;
-  $("planBarText").textContent = `Adjusting "${p.name}": drag to move, scroll to resize.`;
-  $("planDone").focus();
+  $("planBarText").textContent = `Adjusting "${p.name}": drag or use arrow keys to move (Shift for larger steps), scroll or use the buttons to resize.`;
+  $("planEdit").focus();
 }
 function stopPlanEdit() {
   if (!editingPlan) return;
+  const id = editingPlan;
   editingPlan = null;
+  const hadFocus = $("planEdit").contains(document.activeElement) || $("planBar").contains(document.activeElement);
   $("planEdit").hidden = true;
   $("planBar").hidden = true;
   setDirty();
+  if (hadFocus) {
+    const row = [...$("planList").querySelectorAll(".plan")].find(r => r.dataset.id === id);
+    const b = row && row.querySelector('[data-act="edit"]');
+    if (b) b.focus();
+  }
 }
 function scalePlanAt(p, factor, cx, cy0) {
   const z = cy.zoom(), pan = cy.pan();
@@ -1562,6 +1634,16 @@ function scalePlanAt(p, factor, cx, cy0) {
     const r = ov.getBoundingClientRect();
     scalePlanAt(p, f, r.width / 2, r.height / 2);
   };
+  ov.addEventListener("keydown", e => {
+    const d = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+    if (!d || !editingPlan || e.altKey || e.ctrlKey || e.metaKey) return;
+    const p = plans.find(x => x.id === editingPlan);
+    if (!p) return;
+    e.preventDefault();
+    const px = e.shiftKey ? 50 : 10, z = cy.zoom();
+    p.x += d[0] * px / z; p.y += d[1] * px / z;
+    syncPlans();
+  });
   $("planSmaller").onclick = () => step(1 / 1.1);
   $("planLarger").onclick = () => step(1.1);
   $("planDone").onclick = stopPlanEdit;
