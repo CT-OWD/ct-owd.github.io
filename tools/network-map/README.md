@@ -4,14 +4,14 @@ A single-page, browser-only tool for mapping a network: draw physical and logica
 
 ## Files
 
-- `network-map.html` - markup, Content-Security-Policy meta tag, and the Cytoscape CDN script (with SRI). The jsPDF scripts are added from `network-map.js` on demand, with SRI.
+- `index.html` - markup, Content-Security-Policy meta tag, and the Cytoscape CDN script (with SRI). The jsPDF scripts are added from `network-map.js` on demand, with SRI.
 - `network-map.css` - all styles.
 - `network-map.js` - all application code, one classic (non-module) script wrapped in an IIFE, so it also works when opened from `file://`. It is kept as one file because the sections share lexical state.
-- `device-check.html` - a separate standalone page.
+- `../device-check/` - a separate standalone page.
 
 ## Running
 
-Open `network-map.html` in a browser, or visit it on GitHub Pages. An internet connection is needed for the CDN libraries (Cytoscape; pdf.js is loaded only when a PDF floor plan is imported; jsPDF and jspdf-autotable only when the PDF link listing is first exported). If Cytoscape fails to load, a banner explains and offers a reload.
+Open `tools/network-map/index.html` in a browser, or visit `/tools/network-map/` on GitHub Pages (the old `network-map.html` path redirects). An internet connection is needed for the CDN libraries (Cytoscape; pdf.js is loaded only when a PDF floor plan is imported; jsPDF and jspdf-autotable only when the PDF link listing is first exported). If Cytoscape fails to load, a banner explains and offers a reload.
 
 ## Data storage
 
