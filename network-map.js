@@ -350,6 +350,13 @@ function visibleLinks() {
     (ui.view === "both" || l.layer === ui.view) && (ui.showTentative || !l.tentative) && dev(l.a) && dev(l.b));
 }
 
+const linkInVlans = (l, vs) => [...vlanSet(l.vlans)].some(x => vs.has(x));
+/* The links the diagram currently shows: layer view, tentative toggle and the VLAN filter. */
+function currentViewLinks() {
+  const vs = vlanSet(ui.vlan);
+  return visibleLinks().filter(l => !vs.size || linkInVlans(l, vs));
+}
+
 function render(opts = {}) {
   if (curLayout) { try { curLayout.stop(); } catch {} curLayout = null; }
   const c = palette();
@@ -531,7 +538,7 @@ function applyFocus() {
     return;
   }
   if (vs.size) {
-    const keep = cy.edges().filter(e => { const l = lnk(e.data("lid")); return l && [...vlanSet(l.vlans)].some(x => vs.has(x)); });
+    const keep = cy.edges().filter(e => { const l = lnk(e.data("lid")); return l && linkInVlans(l, vs); });
     cy.elements().addClass("faded");
     keep.removeClass("faded").addClass("hl");
     keep.connectedNodes().removeClass("faded");
@@ -1015,6 +1022,138 @@ $("exLinks").onclick = guarded("Links CSV export", () => {
 $("exDevs").onclick = guarded("Devices CSV export", () => {
   download(`devices-${stamp()}.csv`, toCsv(["name", "type", "site", "model", "mgmt_ip", "status", "notes"], state.devices.map(d => ({ ...d, status: stOf(d) }))), "text/csv");
 });
+/* ---------- PDF export of the link listing (jsPDF + jspdf-autotable, loaded on first use) ---------- */
+const JSPDF_BASE = "https://cdnjs.cloudflare.com/ajax/libs/";
+function loadScript(src, integrity) {
+  return new Promise((res, rej) => {
+    const sc = document.createElement("script");
+    sc.src = src; sc.integrity = integrity; sc.crossOrigin = "anonymous";
+    sc.onload = () => res();
+    sc.onerror = () => { sc.remove(); rej(new Error("load")); };
+    document.head.appendChild(sc);
+  });
+}
+let jsPdfReady = null;
+function loadJsPdf() {
+  return jsPdfReady || (jsPdfReady = (async () => {
+    try {
+      // jsPDF 4.2.1 and jspdf-autotable 5.0.9, pinned with SRI. The plugin needs jsPDF first.
+      await loadScript(JSPDF_BASE + "jspdf/4.2.1/jspdf.umd.min.js", "sha512-plOdviVmws4Y3JAvbnpfKb2hVxKM1lCwsi3vmElYRj+tiDLffZ4FVUj5a8vyKJ9pIgl8JCAHEJ4D1iUKBecswg==");
+      await loadScript(JSPDF_BASE + "jspdf-autotable/5.0.9/jspdf.plugin.autotable.min.js", "sha512-p73fJ+Q5sCDFsEa54+EWEEWYipUV2Dc7L+E+yp6jSud5Ht1zbEqiI3OuatH5EDdDLxnOW/UN+FwBu8l+4klwLQ==");
+    } catch {
+      jsPdfReady = null;
+      throw new Error("The PDF library couldn't load. Check your internet connection or content blocker (cdnjs.cloudflare.com), then try again. CSV export still works offline.");
+    }
+    if (!window.jspdf || !window.jspdf.jsPDF) { jsPdfReady = null; throw new Error("The PDF library couldn't start. Reload the page and try again."); }
+    return window.jspdf.jsPDF;
+  })());
+}
+/* The built-in PDF fonts cover Windows-1252 only. Keep those characters; reduce others to their base letter
+   (e.g. Å -> A is kept as-is, ő -> o, ł -> l via decomposition) and show "?" when nothing sensible remains. */
+const WIN1252_EXTRA = new Set("€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ");
+function pdfText(v) {
+  return String(v ?? "").normalize("NFC").replace(/[\r\n]+/g, "\n").replace(/[^\n]/gu, ch => {
+    const c = ch.codePointAt(0);
+    if ((c >= 0x20 && c <= 0x7E) || (c >= 0xA0 && c <= 0xFF) || WIN1252_EXTRA.has(ch)) return ch;
+    if (c === 0x09) return " ";
+    const base = ch.normalize("NFD").replace(/[̀-ͯ]/g, "");
+    return /^[\x20-\x7E]+$/.test(base) ? base : "?";
+  });
+}
+const PDF_STATUS = {
+  up: { label: "Up", text: [11, 83, 38], fill: [221, 241, 227] },
+  down: { label: "Down", text: [139, 24, 16], fill: [250, 224, 220] },
+  unknown: { label: "Unknown", text: [105, 63, 0], fill: [255, 238, 205] }
+};
+function linkStatus(l) {
+  const s = [dev(l.a), dev(l.b)].map(stOf);
+  return s.includes("offline") ? "down" : s.includes("unknown") ? "unknown" : "up";
+}
+function buildPdf(JsPDF, links, scopeText, totalLinks) {
+  const doc = new JsPDF({ orientation: "landscape", unit: "mm", format: "a4", compress: true });
+  const now = new Date(), title = "Network map: link listing";
+  doc.setProperties({ title, subject: "Link listing (" + links.length + " links)", creator: "Network map" });
+  const M = 10, W = doc.internal.pageSize.getWidth(), H = doc.internal.pageSize.getHeight();
+  const rows = [...links].sort((x, y) => natural(x.a, y.a) || natural(x.a_port, y.a_port) || natural(x.b, y.b) || natural(x.b_port, y.b_port) || natural(x.id, y.id));
+  const counts = { up: 0, down: 0, unknown: 0 };
+  let tentative = 0;
+  const devs = new Set();
+  const body = rows.map(l => {
+    const st = linkStatus(l); counts[st]++; if (l.tentative) tentative++;
+    devs.add(l.a); devs.add(l.b);
+    return [l.id, l.a, l.a_port, l.b, l.b_port, l.layer === "logical" ? "Logical" : "Physical",
+      (MEDIA[l.layer] || {})[l.media] || l.media, l.speed, l.vlans, PDF_STATUS[st].label, l.tentative ? "Yes" : "No", l.notes].map(pdfText);
+  });
+  doc.setFont("helvetica", "bold"); doc.setFontSize(16); doc.setTextColor(20, 30, 45);
+  doc.text(title, M, M + 6);
+  doc.setFont("helvetica", "normal"); doc.setFontSize(9); doc.setTextColor(50, 60, 75);
+  const layers = { physical: rows.filter(l => l.layer !== "logical").length };
+  layers.logical = rows.length - layers.physical;
+  const lines = [
+    "Generated " + now.toLocaleString() + ". Scope: " + scopeText + ".",
+    `Links in this listing: ${rows.length} of ${totalLinks} in the map (${layers.physical} physical, ${layers.logical} logical). Devices in the map: ${state.devices.length}; devices used by these links: ${devs.size}.`,
+    `Link status: ${counts.up} up, ${counts.down} down, ${counts.unknown} unknown. Tentative (unconfirmed) links: ${tentative}.`,
+    "Status is derived from the devices at both ends: Down if either end is offline, Unknown if either end is unknown, otherwise Up."
+  ].map(pdfText);
+  lines.forEach((t, i) => doc.text(doc.splitTextToSize(t, W - 2 * M), M, M + 13 + i * 4.6));
+  const widths = [12, 33, 22, 33, 22, 15, 22, 13, 20, 17, 17];   // Notes takes the rest
+  const head = ["Link ID", "Device A", "Port A", "Device B", "Port B", "Layer", "Media", "Speed", "VLAN", "Status", "Tentative", "Notes"];
+  const columnStyles = {};
+  widths.forEach((w, i) => { columnStyles[i] = { cellWidth: w }; });
+  columnStyles[11] = { cellWidth: W - 2 * M - widths.reduce((a, b) => a + b, 0) };
+  const opts = {
+    head: [head], body, startY: M + 13 + lines.length * 4.6 + 1,
+    margin: { top: M, right: M, bottom: M + 6, left: M },
+    theme: "grid", showHead: "everyPage", rowPageBreak: "avoid",
+    styles: { font: "helvetica", fontSize: 7.5, cellPadding: 1.4, overflow: "linebreak", valign: "top", textColor: [25, 32, 42], lineColor: [200, 206, 214], lineWidth: 0.1 },
+    headStyles: { fillColor: [31, 42, 55], textColor: [255, 255, 255], fontStyle: "bold" },
+    alternateRowStyles: { fillColor: [241, 244, 248] },
+    bodyStyles: { fillColor: [255, 255, 255] },
+    columnStyles,
+    didParseCell: d => {
+      if (d.section !== "body") return;
+      if (d.column.index === 9) {
+        const st = Object.values(PDF_STATUS).find(s => s.label === d.cell.raw) || PDF_STATUS.up;
+        d.cell.styles.fillColor = st.fill; d.cell.styles.textColor = st.text; d.cell.styles.fontStyle = "bold";
+      } else if (d.column.index === 10 && d.cell.raw === "Yes") {
+        d.cell.styles.fontStyle = "bold"; d.cell.styles.textColor = PDF_STATUS.unknown.text;
+      }
+    }
+  };
+  if (typeof doc.autoTable === "function") doc.autoTable(opts); else window.jspdf.autoTable(doc, opts);
+  const pages = doc.getNumberOfPages();
+  for (let i = 1; i <= pages; i++) {
+    doc.setPage(i); doc.setFont("helvetica", "normal"); doc.setFontSize(8); doc.setTextColor(70, 80, 95);
+    doc.text("Network map, " + now.toISOString().slice(0, 10), M, H - 6);
+    doc.text(`Page ${i} of ${pages}`, W - M, H - 6, { align: "right" });
+  }
+  return { blob: doc.output("blob"), pages, rows: rows.length };
+}
+$("exPdf").onclick = async () => {
+  const btn = $("exPdf");
+  if (btn.disabled) return;
+  const all = $("pdfScope").value === "all";
+  const links = all ? state.links.filter(l => dev(l.a) && dev(l.b)) : currentViewLinks();
+  if (!links.length) { msg("data_msg", "There are no links to export."); return; }
+  btn.disabled = true;
+  msg("data_msg", "Generating…");
+  try {
+    const t0 = performance.now();
+    const JsPDF = await loadJsPdf();
+    await new Promise(r => setTimeout(r, 30));   // let the status text paint before the synchronous build
+    const vs = vlanSet(ui.vlan);
+    const scopeText = all ? "all links" : "current view (" + [ui.view === "both" ? "physical and logical" : ui.view + " layer",
+      ui.showTentative ? "" : "tentative links hidden", vs.size ? "VLAN filter " + ui.vlan.trim() : ""].filter(Boolean).join(", ") + ")";
+    const out = buildPdf(JsPDF, links, scopeText, state.links.length);
+    download(`network-links-${stamp()}.pdf`, out.blob);
+    const secs = ((performance.now() - t0) / 1000).toFixed(1);
+    msg("data_msg", `Exported ${out.rows} link${out.rows === 1 ? "" : "s"} to PDF (${out.pages} page${out.pages === 1 ? "" : "s"}, ${secs} s).`);
+  } catch (err) {
+    msg("data_msg", "PDF export failed: " + ((err && err.message) || err), true);
+  } finally {
+    btn.disabled = false;
+  }
+};
 $("exPng").onclick = async () => {
   try {
   const name = `network-map-${ui.view}-${stamp()}.png`;

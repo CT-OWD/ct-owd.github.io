@@ -4,14 +4,14 @@ A single-page, browser-only tool for mapping a network: draw physical and logica
 
 ## Files
 
-- `network-map.html` - markup, Content-Security-Policy meta tag, and the Cytoscape CDN script (with SRI).
+- `network-map.html` - markup, Content-Security-Policy meta tag, and the Cytoscape CDN script (with SRI). The jsPDF scripts are added from `network-map.js` on demand, with SRI.
 - `network-map.css` - all styles.
 - `network-map.js` - all application code, one classic (non-module) script wrapped in an IIFE, so it also works when opened from `file://`. It is kept as one file because the sections share lexical state.
 - `device-check.html` - a separate standalone page.
 
 ## Running
 
-Open `network-map.html` in a browser, or visit it on GitHub Pages. An internet connection is needed for the CDN libraries (Cytoscape; pdf.js is loaded only when a PDF floor plan is imported). If Cytoscape fails to load, a banner explains and offers a reload.
+Open `network-map.html` in a browser, or visit it on GitHub Pages. An internet connection is needed for the CDN libraries (Cytoscape; pdf.js is loaded only when a PDF floor plan is imported; jsPDF and jspdf-autotable only when the PDF link listing is first exported). If Cytoscape fails to load, a banner explains and offers a reload.
 
 ## Data storage
 
@@ -21,6 +21,16 @@ Everything stays in the browser:
 - IndexedDB database `network-map` - floor plan images (too large for localStorage).
 
 Use Export JSON for backups or to move the map to another browser; CSV import/export covers links and devices.
+
+## PDF link listing
+
+Import and export > Export links PDF writes `network-links-YYYY-MM-DD.pdf`: A4 landscape, selectable text, a repeated header row, zebra striping and "Page X of Y" footers. The first page has a title, generation time, link and device totals and a status summary. Columns: Link ID, Device A, Port A, Device B, Port B, Layer, Media, Speed, VLAN, Status, Tentative, Notes. Rows are sorted by Device A, then port (natural order), then Device B.
+
+- **Scope** (select next to the button): "Current view" (default) applies the Physical/Logical/Both view, the Tentative links toggle and the VLAN filter; "All links" exports everything. The result message shows how many links were exported, the page count and the time taken.
+- **Status** is derived, since links have no status of their own: Down if either end device is offline, Unknown if either is unknown, otherwise Up. It is printed as text with a colour cue; the Tentative column is separate.
+- **Libraries**: jsPDF 4.2.1 and jspdf-autotable 5.0.9 from cdnjs, pinned with SRI (sha512) and loaded on first click. Neither needs `eval`, so the CSP is unchanged. If loading fails, an error is shown and the rest of the app keeps working. Nothing is uploaded; the PDF is built in the browser.
+- **Characters**: the built-in PDF font covers Western European text (Windows-1252: accents, curly quotes, dashes, euro). Other characters are reduced to their base letter where possible (for example `ő` becomes `o`), otherwise shown as `?` (CJK, Greek, Cyrillic, emoji).
+- **Size**: generation is synchronous; about 1,200 links take roughly 1 second and make about 45 pages.
 
 ## Content-Security-Policy
 
