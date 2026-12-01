@@ -4,7 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Network map</title>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/cytoscape/3.35.0/cytoscape.min.js"></script>
+<meta name="description" content="Interactive network map: draw physical and logical links between devices, track ports, VLANs and outages, and keep everything in your browser.">
+<meta name="theme-color" content="#E9EDF1" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#10151B" media="(prefers-color-scheme: dark)">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%236D28D9'/%3E%3Cg stroke='%23fff' stroke-width='2' fill='%23fff'%3E%3Cpath d='M16 9L8 22M16 9l8 13M8 22h16' fill='none'/%3E%3Ccircle cx='16' cy='9' r='3.5'/%3E%3Ccircle cx='8' cy='22' r='3.5'/%3E%3Ccircle cx='24' cy='22' r='3.5'/%3E%3C/g%3E%3C/svg%3E">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/cytoscape/3.35.0/cytoscape.min.js" integrity="sha512-WTzFJXL8IT0KfXQbhpSuiMAZLZVBva+KvDnVv60eLhVlqmHoZI8pPSRreFrKyuXCgkEs10zvxx2Ec6lULypk2Q==" crossorigin="anonymous"></script>
 <style>
 :root {
   color-scheme: light;
@@ -15,10 +20,12 @@
   --muted: #5A6674;
   --line: #C9D1DA;
   --accent: #6D28D9;
-  --down: #D32F2F;
+  --down: #C62828;
   --tag: #FFFFFF;
   --group: #DDE3E9;
-  --warn: #B45309;
+  --warn: #9A4A08;
+  --on-accent: #FFFFFF;
+  --control-border: #7A8694;
   --font: "Segoe UI", "SF Pro Text", system-ui, -apple-system, Roboto, sans-serif;
 }
 @media (prefers-color-scheme: dark) {
@@ -35,6 +42,8 @@
     --tag: #232D39;
     --group: #161D25;
     --warn: #F0A848;
+    --on-accent: #10151B;
+    --control-border: #6B7886;
   }
 }
 * { box-sizing: border-box; }
@@ -42,16 +51,16 @@ html, body { height: 100%; margin: 0; }
 body {
   font-family: var(--font); font-size: 14px; line-height: 1.45;
   background: var(--bg); color: var(--ink);
-  display: grid; grid-template-rows: auto 1fr; height: 100vh;
+  display: grid; grid-template-rows: auto 1fr; height: 100vh; height: 100dvh;
 }
 button, input, select, textarea { font: inherit; color: var(--ink); }
 input, select, textarea {
-  background: var(--surface); border: 1px solid var(--line); border-radius: 6px;
+  background: var(--surface); border: 1px solid var(--control-border); border-radius: 6px;
   padding: 5px 8px; min-width: 0;
 }
 textarea { resize: vertical; min-height: 52px; }
 button {
-  background: var(--surface); border: 1px solid var(--line); border-radius: 6px;
+  background: var(--surface); border: 1px solid var(--control-border); border-radius: 6px;
   padding: 5px 10px; cursor: pointer;
 }
 button:hover { border-color: var(--muted); }
@@ -59,8 +68,8 @@ button.primary { background: var(--ink); color: var(--surface); border-color: va
 button.danger { color: var(--down); }
 .badge.down { color: var(--down); border-color: var(--down); }
 .status-seg { margin-top: 2px; }
-.status-seg button[data-st="offline"][aria-pressed="true"] { background: var(--down); border-color: var(--down); color: #fff; }
-.status-seg button[data-st="unknown"][aria-pressed="true"] { background: var(--warn); color: #fff; }
+.status-seg button[data-st="offline"][aria-pressed="true"] { background: var(--down); border-color: var(--down); color: var(--on-accent); }
+.status-seg button[data-st="unknown"][aria-pressed="true"] { background: var(--warn); border-color: var(--warn); color: var(--on-accent); }
 label.check { display: flex; align-items: center; gap: 8px; font-size: 13px; }
 .outage-list { display: grid; gap: 2px; font-size: 13px; }
 h3.sub { font-size: 13px; margin: 6px 0 2px; color: var(--muted); font-weight: 600; }
@@ -71,13 +80,17 @@ header {
   padding: 10px 14px; background: var(--surface); border-bottom: 1px solid var(--line);
 }
 header h1 { font-size: 16px; margin: 0 8px 0 0; font-weight: 650; letter-spacing: -0.01em; }
-.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; }
+.seg { display: inline-flex; border: 1px solid var(--control-border); border-radius: 7px; overflow: hidden; }
 .seg button { border: 0; border-radius: 0; padding: 5px 12px; background: var(--surface); }
-.seg button + button { border-left: 1px solid var(--line); }
+.seg button + button { border-left: 1px solid var(--control-border); }
 .seg button[aria-pressed="true"] { background: var(--ink); color: var(--surface); }
 .ctl { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 13px; }
 .ctl input[type="search"] { width: 170px; }
 .ctl input.vlan { width: 70px; }
+#searchMsg { min-width: 0; overflow-wrap: anywhere; }
+header details.opts { border: 0; display: contents; }
+header details.opts > summary { display: none; }
+header .opts-body { display: contents; }
 #saveStatus { color: var(--muted); font-size: 13px; margin-left: auto; }
 #saveStatus.warn { color: var(--warn); }
 #counts { color: var(--muted); font-size: 13px; }
@@ -154,10 +167,26 @@ tbody th { color: inherit; font-weight: 400; }
 .badge.warn { color: var(--warn); border-color: var(--warn); }
 
 @media (max-width: 860px) {
-  body { height: auto; min-height: 100vh; }
+  body { height: auto; min-height: 100vh; min-height: 100dvh; }
   main { grid-template-columns: 1fr; }
   #stage { height: 65vh; }
   aside { border-left: 0; border-top: 1px solid var(--line); }
+}
+@media (max-width: 700px) {
+  #stage { height: 55vh; height: 55dvh; }
+  header { padding: 8px 10px; gap: 8px 12px; }
+  header h1 { flex: 1 0 auto; }
+  .ctl input[type="search"] { width: min(170px, 42vw); }
+  header details.opts { display: block; flex: 1 1 100%; border: 0; }
+  header details.opts > summary {
+    display: inline-flex; gap: 8px; padding: 5px 10px; border: 1px solid var(--control-border);
+    border-radius: 6px; background: var(--surface); font-weight: 500;
+  }
+  header .opts-body { display: flex; flex-wrap: wrap; gap: 8px 14px; padding-top: 8px; }
+}
+@media (pointer: coarse) {
+  button, input, select, summary { min-height: 44px; }
+  input[type="checkbox"], input[type="radio"] { min-height: 0; width: 22px; height: 22px; }
 }
 
 /* a11y additions */
@@ -196,11 +225,16 @@ h2.sel:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     </select>
   </label>
   <button id="relayout">Rearrange</button>
+  <details class="opts" id="hdrOptions" open>
+    <summary>Options</summary>
+    <div class="opts-body">
   <label class="ctl"><input id="groupSites" type="checkbox"> Group by site</label>
   <label class="ctl"><input id="showPorts" type="checkbox" checked> Port tags</label>
   <label class="ctl"><input id="showSpeed" type="checkbox"> Speeds</label>
   <label class="ctl"><input id="showTentative" type="checkbox" checked> Tentative links</label>
   <label class="ctl"><input id="outageFocus" type="checkbox"> Outage focus</label>
+    </div>
+  </details>
   <button id="fit">Fit</button>
   <button class="danger" id="clearAll">Clear map</button>
   <span id="counts"></span>
@@ -337,7 +371,16 @@ h2.sel:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 <datalist id="deviceList"></datalist>
 <datalist id="siteList"></datalist>
 
+<div id="libBanner" role="alert" hidden style="position:fixed;left:0;right:0;top:0;z-index:100;padding:12px 16px;background:var(--down);color:var(--on-accent);font-weight:600">
+  The map library (Cytoscape) failed to load, so the map can't be shown. You may be offline or a content blocker may be blocking cdnjs.cloudflare.com. Check your connection and reload the page.
+  <button onclick="location.reload()" style="margin-left:8px">Reload</button>
+</div>
 <script>
+(function () {
+if (!window.cytoscape) {
+  document.getElementById("libBanner").hidden = false;
+  return;
+}
 /* ---------- Vocabulary ---------- */
 const TYPES = {
   router: "Router", switch: "Switch", firewall: "Firewall", server: "Server",
@@ -1308,9 +1351,13 @@ $("clearAll").onclick = () => {
   if (storage) status("Map cleared. Changes save automatically in this browser.");
 };
 
-window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+function onMq(mq, fn) { if (mq.addEventListener) mq.addEventListener("change", fn); else if (mq.addListener) mq.addListener(fn); }
+onMq(window.matchMedia("(prefers-color-scheme: dark)"), () => {
   cy.style(buildStyle()); render();
 });
+const narrowMq = window.matchMedia("(max-width: 700px)");
+const syncOptions = () => { $("hdrOptions").open = !narrowMq.matches; };
+syncOptions(); onMq(narrowMq, syncOptions);
 
 /* ---------- Sample data ---------- */
 function loadSample() {
@@ -1433,7 +1480,12 @@ function loadPdfJs() {
   return pdfReady || (pdfReady = new Promise((res, rej) => {
     const sc = document.createElement("script");
     sc.src = base + "pdf.min.js";
-    sc.onload = () => { window.pdfjsLib.GlobalWorkerOptions.workerSrc = base + "pdf.worker.min.js"; res(window.pdfjsLib); };
+    sc.integrity = "sha512-q+4liFwdPC/bNdhUpZx6aXDx/h77yEQtn4I1slHydcbZK34nLaR3cAeYSJshoxIOq3mjEf7xJE8YWIUHMn+oCQ==";
+    sc.crossOrigin = "anonymous";
+    sc.onload = () => {
+      if (!window.pdfjsLib) { pdfReady = null; rej(new Error("The PDF reader couldn't start. Export the PDF page as a PNG and import that.")); return; }
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc = base + "pdf.worker.min.js"; res(window.pdfjsLib);
+    };
     sc.onerror = () => { pdfReady = null; rej(new Error("The PDF reader couldn't load. Check your internet connection, or export the PDF page as a PNG and import that.")); };
     document.head.appendChild(sc);
   }));
@@ -1660,6 +1712,7 @@ if (!loadSaved()) {
   else status(storage ? "Showing the sample map. Your changes save automatically in this browser."
                  : "Autosave isn't available here. Export JSON to keep changes.", !storage);
 }
+})();
 </script>
 </body>
 </html>
