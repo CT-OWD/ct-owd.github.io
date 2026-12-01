@@ -384,13 +384,16 @@ const storage = (() => {
 let saveTimer = null;
 function status(text, warn) { $("saveStatus").textContent = text; $("saveStatus").classList.toggle("warn", !!warn); }
 const clock = t => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+let saveBlocked = false;   // set when stored data was unreadable; cleared on the user's next action
 function setDirty() {
+  saveBlocked = false;
   ui.dirty = true;
   clearTimeout(saveTimer);
   saveTimer = setTimeout(saveNow, 400);
 }
 function saveNow() {
   clearTimeout(saveTimer); saveTimer = null;
+  if (saveBlocked) return;
   if (!storage) { status("Autosave isn't available here. Export JSON to keep changes.", true); return; }
   try {
     savePositions();
@@ -401,23 +404,27 @@ function saveNow() {
     }));
     ui.dirty = false;
     status("Saved in this browser at " + clock(now));
+    if ($("data_msg").dataset.quota) { $("data_msg").dataset.quota = ""; msg("data_msg", ""); }
   } catch (err) {
     status("Autosave failed (browser storage may be full). Export JSON to keep changes.", true);
+    const quota = err && (err.name === "QuotaExceededError" || err.name === "NS_ERROR_DOM_QUOTA_REACHED" || err.code === 22 || err.code === 1014);
+    if (quota) { msg("data_msg", "Browser storage is full, so autosave stopped. Export JSON now to keep your changes.", true); $("data_msg").dataset.quota = "1"; }
   }
 }
 function loadSaved() {
   if (!storage) return false;
+  let raw = null;
   try {
-    const raw = storage.getItem(STORE_KEY);
+    raw = storage.getItem(STORE_KEY);
     if (!raw) return false;
-    const d = JSON.parse(raw);
-    if (!Array.isArray(d.devices) || !Array.isArray(d.links)) return false;
+    const d = normalizeState(JSON.parse(raw));
+    if (!d) throw new Error("Saved data has no devices and links arrays.");
     state = { devices: d.devices, links: d.links };
-    plans = Array.isArray(d.plans) ? d.plans : [];
+    plans = d.plans;
     loadPlanImages();
     const p = d.prefs || {};
     if (MEDIA[p.view] || p.view === "both") setView(p.view, true);
-    if (p.layout) { ui.layout = p.layout; $("layout").value = p.layout; }
+    if (typeof p.layout === "string" && p.layout && [...$("layout").options].some(o => o.value === p.layout)) { ui.layout = p.layout; $("layout").value = p.layout; }
     ui.groupSites = !!p.groupSites; $("groupSites").checked = ui.groupSites;
     ui.showPorts = p.showPorts !== false; $("showPorts").checked = ui.showPorts;
     ui.showSpeed = !!p.showSpeed; $("showSpeed").checked = ui.showSpeed;
@@ -425,16 +432,91 @@ function loadSaved() {
     render({ fit: true });
     status(d.savedAt ? "Restored from this browser, last saved " + new Date(d.savedAt).toLocaleString() : "Restored from this browser");
     return true;
-  } catch { return false; }
+  } catch (err) {
+    try { if (raw) storage.setItem(STORE_KEY + ":corrupt", raw); } catch {}
+    saveBlocked = true;
+    state = { devices: [], links: [] }; plans = [];
+    loadSavedError = "The map saved in this browser couldn't be read, so it was left untouched (a copy is kept under " + STORE_KEY + ":corrupt). Import a backup or make an edit to start over.";
+    return false;
+  }
 }
+let loadSavedError = "";
+
+/* ---------- Normalizing untrusted data (storage, JSON import) ---------- */
+const str = v => (typeof v === "string" || typeof v === "number" || typeof v === "boolean") ? String(v).trim() : "";
+const fin = (v, dflt, lo, hi) => {
+  if (v === null || v === "" || typeof v === "boolean") return dflt;
+  const n = Number(v);
+  if (!Number.isFinite(n)) return dflt;
+  return Math.min(hi ?? Infinity, Math.max(lo ?? -Infinity, n));
+};
+const IMG_RE = /^data:image\/(png|jpeg|webp|gif);base64,/;
+function normalizePlan(raw, opts) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const hasImg = typeof raw.image === "string" && IMG_RE.test(raw.image);
+  if (opts && opts.requireImage && !hasImg) return null;
+  const id = str(raw.id) || "P" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  const out = {
+    id, name: str(raw.name) || "Floor plan",
+    x: fin(raw.x, 0), y: fin(raw.y, 0),
+    w: fin(raw.w, 100, 1), h: fin(raw.h, 100, 1),
+    scale: fin(raw.scale, 1, 0.001, 1000), opacity: fin(raw.opacity, 0.6, 0, 1),
+    visible: raw.visible !== false
+  };
+  if (hasImg) out.image = raw.image;
+  return out;
+}
+function normalizeState(raw) {
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.devices) || !Array.isArray(raw.links)) return null;
+  const devices = [], byLower = new Map();
+  raw.devices.forEach(r => {
+    if (!r || typeof r !== "object") return;
+    const name = str(r.name);
+    if (!name || byLower.has(name.toLowerCase())) return;
+    const d = { name, type: TYPES[str(r.type)] ? str(r.type) : "other", site: str(r.site), model: str(r.model),
+                mgmt_ip: str(r.mgmt_ip), status: STATUS[str(r.status)] ? str(r.status) : "online", notes: str(r.notes) };
+    if (r.x !== undefined && r.y !== undefined && Number.isFinite(Number(r.x)) && Number.isFinite(Number(r.y)) && r.x !== null && r.y !== null && r.x !== "" && r.y !== "") { d.x = Number(r.x); d.y = Number(r.y); }
+    devices.push(d); byLower.set(name.toLowerCase(), d);
+  });
+  const canon = n => { const k = str(n); if (!k) return ""; let d = byLower.get(k.toLowerCase());
+    if (!d) { d = { name: k, type: "other", site: "", model: "", mgmt_ip: "", status: "online", notes: "" }; devices.push(d); byLower.set(k.toLowerCase(), d); }
+    return d.name; };
+  const ids = new Set(); let n = 1;
+  const links = [];
+  raw.links.forEach(r => {
+    if (!r || typeof r !== "object") return;
+    if (!str(r.a) || !str(r.b) || str(r.a).toLowerCase() === str(r.b).toLowerCase()) return;
+    let id = str(r.id);
+    if (id) { if (ids.has(id)) return; }
+    else { do { id = "L" + n++; } while (ids.has(id)); }
+    ids.add(id);
+    const layer = str(r.layer) === "logical" ? "logical" : "physical";
+    const media = str(r.media);
+    links.push({ id, a: canon(r.a), a_port: str(r.a_port), b: canon(r.b), b_port: str(r.b_port), layer,
+      media: MEDIA[layer][media] ? media : (layer === "logical" ? "other" : "copper"),
+      speed: str(r.speed), vlans: str(r.vlans), notes: str(r.notes), tentative: r.tentative === true || r.tentative === "true" });
+  });
+  const plans = Array.isArray(raw.plans) ? raw.plans.map(p => normalizePlan(p)).filter(Boolean) : [];
+  const seenP = new Set();
+  const uniquePlans = plans.filter(p => !seenP.has(p.id) && seenP.add(p.id));
+  const prefs = raw.prefs && typeof raw.prefs === "object" ? raw.prefs : {};
+  return { devices, links, plans: uniquePlans, prefs, savedAt: Number.isFinite(Number(raw.savedAt)) ? Number(raw.savedAt) : 0 };
+}
+const devCI = name => { const k = String(name ?? "").trim().toLowerCase(); return state.devices.find(d => d.name.toLowerCase() === k); };
+
 window.addEventListener("beforeunload", e => {
   if (saveTimer) saveNow();
   if (!storage && ui.dirty) { e.preventDefault(); e.returnValue = ""; }
 });
+window.addEventListener("pagehide", () => { if (saveTimer) saveNow(); });
+window.addEventListener("storage", e => {
+  if (e.key === STORE_KEY && e.storageArea === storage)
+    status("Another tab changed this map. Reload to see it; saving here will overwrite it.", true);
+});
 document.addEventListener("visibilitychange", () => { if (document.hidden && saveTimer) saveNow(); });
 
 function ensureDevice(name) {
-  if (!dev(name)) { state.devices.push({ name, type: "other", site: "", model: "", mgmt_ip: "", notes: "" }); return true; }
+  if (!devCI(name)) { state.devices.push({ name, type: "other", site: "", model: "", mgmt_ip: "", notes: "" }); return true; }
   return false;
 }
 
@@ -774,10 +856,11 @@ function editLink(id) {
 }
 $("l_clear").onclick = clearLinkForm;
 $("l_save").onclick = () => {
-  const a = $("l_a").value.trim(), b = $("l_b").value.trim();
+  let a = $("l_a").value.trim(), b = $("l_b").value.trim();
   if (!a || !b) return msg("l_msg", "Enter a device on both ends.", true);
-  if (a === b) return msg("l_msg", "Both ends are the same device. Pick a different device for end B.", true);
+  if (a.toLowerCase() === b.toLowerCase()) return msg("l_msg", "Both ends are the same device. Pick a different device for end B.", true);
   const created = [a, b].filter(ensureDevice);
+  a = devCI(a).name; b = devCI(b).name;
   const data = {
     a, a_port: $("l_a_port").value.trim(), b, b_port: $("l_b_port").value.trim(),
     layer: $("l_layer").value, media: $("l_media").value,
@@ -827,7 +910,7 @@ $("d_clear").onclick = clearDeviceForm;
 $("d_save").onclick = () => {
   const name = $("d_name").value.trim();
   if (!name) return msg("d_msg", "Enter a device name.", true);
-  if (name !== editingDevice && dev(name)) return msg("d_msg", `${name} already exists. Use a different name or edit that device.`, true);
+  if (name !== editingDevice && devCI(name) && devCI(name) !== dev(editingDevice)) return msg("d_msg", `${name} already exists. Use a different name or edit that device.`, true);
   const data = { name, type: $("d_type").value, site: $("d_site").value.trim(),
                  model: $("d_model").value.trim(), mgmt_ip: $("d_ip").value.trim(), status: $("d_status").value, notes: $("d_notes").value.trim() };
   if (editingDevice) {
@@ -970,9 +1053,13 @@ function download(name, content, type) {
   setTimeout(() => URL.revokeObjectURL(url), 2000);
 }
 const stamp = () => new Date().toISOString().slice(0, 10);
-function csvCell(v) { v = String(v ?? ""); return /[",\n\r]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; }
+function csvCell(v) { v = String(v ?? ""); if (/^[=+\-@\t\r]/.test(v)) v = "'" + v; return /[",\n\r]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; }
 function toCsv(cols, rows) { return [cols.join(","), ...rows.map(r => cols.map(c => csvCell(r[c])).join(","))].join("\n"); }
 function parseCsv(text) {
+  text = String(text).replace(/^\uFEFF/, "");
+  const firstLine = text.split(/\r\n|\n|\r/, 1)[0];
+  const cnt = c => firstLine.split(c).length - 1;
+  const delim = cnt(",") === 0 && cnt(";") > 0 && cnt(";") >= cnt("\t") ? ";" : (cnt(",") === 0 && cnt("\t") > 0 ? "\t" : ",");
   const rows = []; let row = [], cell = "", q = false;
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
@@ -980,7 +1067,7 @@ function parseCsv(text) {
       if (ch === '"') { if (text[i + 1] === '"') { cell += '"'; i++; } else q = false; }
       else cell += ch;
     } else if (ch === '"') q = true;
-    else if (ch === ",") { row.push(cell); cell = ""; }
+    else if (ch === delim) { row.push(cell); cell = ""; }
     else if (ch === "\n" || ch === "\r") {
       if (ch === "\r" && text[i + 1] === "\n") i++;
       row.push(cell); cell = ""; if (row.some(x => x.trim())) rows.push(row); row = [];
@@ -1050,40 +1137,47 @@ $("importFile").onchange = async e => {
   e.target.value = "";
   try {
     if (/\.json$/i.test(file.name) || text.trim().startsWith("{")) {
-      const data = JSON.parse(text);
-      if (!Array.isArray(data.devices) || !Array.isArray(data.links)) throw new Error("The JSON needs devices and links arrays.");
+      const rawData = JSON.parse(text);
+      const data = normalizeState(rawData);
+      if (!data) throw new Error("The JSON needs devices and links arrays.");
       if (state.devices.length && !confirm("Replace the current map with this file?")) return;
+      const dropD = rawData.devices.length - data.devices.length, dropL = rawData.links.length - data.links.length;
       state = { devices: data.devices, links: data.links };
-      if (Array.isArray(data.plans)) await replacePlansFromJson(data.plans);
-      state.links.forEach(l => { if (!l.id) l.id = newId(); l.layer = l.layer === "logical" ? "logical" : "physical"; if (!l.media) l.media = l.layer === "logical" ? "other" : "copper"; });
-      state.links.forEach(l => { ensureDevice(l.a); ensureDevice(l.b); });
+      if (Array.isArray(rawData.plans)) await replacePlansFromJson(rawData.plans);
       focusNode = null; render({ fit: true }); setDirty();
-      msg("data_msg", `Loaded ${state.devices.length} devices and ${state.links.length} links.`);
+      const dropped = [dropL > 0 ? `${dropL} invalid or duplicate link${dropL === 1 ? "" : "s"}` : "", dropD > 0 ? `${dropD} invalid or duplicate device${dropD === 1 ? "" : "s"}` : ""].filter(Boolean);
+      msg("data_msg", `Loaded ${state.devices.length} devices and ${state.links.length} links.` + (dropped.length ? " Skipped " + dropped.join(" and ") + "." : ""));
     } else {
       const rows = parseCsv(text);
       if (!rows.length) throw new Error("The CSV has no data rows.");
       const keys = Object.keys(rows[0]);
       if (keys.includes("a_device") && keys.includes("b_device")) {
-        let added = 0, newDevs = 0;
+        let added = 0, newDevs = 0, skipped = 0, dupes = 0;
+        const key = l => [l.a, l.a_port, l.b, l.b_port, l.layer].map(x => String(x).toLowerCase()).join("\u0001");
+        const seen = new Set(state.links.map(key));
         rows.forEach(r => {
-          if (!r.a_device || !r.b_device) return;
+          if (!r.a_device || !r.b_device) { skipped++; return; }
+          if (r.a_device.toLowerCase() === r.b_device.toLowerCase()) { skipped++; return; }
           const layer = (r.layer || "").toLowerCase() === "logical" ? "logical" : "physical";
           const media = (r.type || r.media || "").toLowerCase();
           newDevs += ensureDevice(r.a_device) + ensureDevice(r.b_device);
-          state.links.push({ id: newId(), a: r.a_device, a_port: r.a_port || "", b: r.b_device, b_port: r.b_port || "",
+          const nl = { id: newId(), a: devCI(r.a_device).name, a_port: r.a_port || "", b: devCI(r.b_device).name, b_port: r.b_port || "",
             layer, media: MEDIA[layer][media] ? media : (layer === "logical" ? "other" : "copper"),
             speed: r.speed || "", vlans: r.vlans || "", notes: r.notes || "",
-            tentative: /^(y|yes|true|1|tentative)$/i.test(r.tentative || "") });
+            tentative: /^(y|yes|true|1|tentative)$/i.test(r.tentative || "") };
+          const k = key(nl);
+          if (seen.has(k)) { dupes++; return; }
+          seen.add(k); state.links.push(nl);
           added++;
         });
         setDirty(); render({ layout: newDevs ? ui.layout : null });
-        msg("data_msg", `Added ${added} links and ${newDevs} new devices.`);
+        msg("data_msg", `Added ${added} links and ${newDevs} new devices.` + (dupes ? ` Skipped ${dupes} duplicate link${dupes === 1 ? "" : "s"}.` : "") + (skipped ? ` Skipped ${skipped} invalid row${skipped === 1 ? "" : "s"}.` : ""));
       } else if (keys.includes("name")) {
         let added = 0, updated = 0;
         rows.forEach(r => {
           if (!r.name) return;
           const type = TYPES[(r.type || "").toLowerCase()] ? r.type.toLowerCase() : "other";
-          const d = dev(r.name);
+          const d = devCI(r.name);
           const data = { type, site: r.site || "", model: r.model || "", mgmt_ip: r.mgmt_ip || r.ip || "", status: STATUS[(r.status || "").toLowerCase()] ? r.status.toLowerCase() : "online", notes: r.notes || "" };
           if (d) { Object.assign(d, data); updated++; } else { state.devices.push({ name: r.name, ...data }); added++; }
         });
@@ -1103,7 +1197,7 @@ $("loadSample").onclick = () => {
 };
 $("clearAll").onclick = () => {
   if ((state.devices.length || plans.length) && !confirm("Clear every device, link, and floor plan? The copy saved in this browser is cleared too. Export JSON first if you want a backup.")) return;
-  state = { devices: [], links: [] };
+  state = { devices: [], links: [] }; saveBlocked = false;
   stopPlanEdit(); plans = []; planImgs.clear(); idb.clear().catch(() => {}); renderPlans();
   focusNode = null; ui.vlan = ""; $("vlan").value = ""; $("search").value = "";
   clearLinkForm(); clearDeviceForm(); msg("data_msg", "");
@@ -1210,12 +1304,14 @@ async function replacePlansFromJson(list) {
   for (const p of plans) idb.del(p.id).catch(() => {});
   planImgs.clear();
   plans = [];
-  list.forEach(p => {
-    if (!p || !p.image) return;
-    const id = p.id || "P" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  const seen = new Set();
+  (Array.isArray(list) ? list : []).forEach(raw => {
+    const p = normalizePlan(raw, { requireImage: true });
+    if (!p || seen.has(p.id)) return;
+    seen.add(p.id);
     const { image, ...meta } = p;
-    plans.push({ visible: true, opacity: 0.6, scale: 1, x: 0, y: 0, ...meta, id });
-    storeImage(id, image);
+    plans.push(meta);
+    storeImage(p.id, image);
   });
   renderPlans();
 }
@@ -1418,7 +1514,8 @@ clearLinkForm();
 clearDeviceForm();
 if (!loadSaved()) {
   loadSample();
-  status(storage ? "Showing the sample map. Your changes save automatically in this browser."
+  if (loadSavedError) { status(loadSavedError, true); msg("data_msg", loadSavedError, true); }
+  else status(storage ? "Showing the sample map. Your changes save automatically in this browser."
                  : "Autosave isn't available here. Export JSON to keep changes.", !storage);
 }
 </script>
