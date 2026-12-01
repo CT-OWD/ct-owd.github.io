@@ -58,7 +58,7 @@
 </div>
 
 <div id="roBanner" role="region" aria-label="View-only shared map" hidden>
-  <span id="roText"><strong>View-only.</strong> You are looking at a shared map. Nothing here is saved, and your own map is untouched. Floor plans are not included in links; share a bundle file instead.</span>
+  <span id="roText"><strong>View-only.</strong> <span id="roWhen" hidden></span> You are looking at a shared map. Nothing here is saved, and your own map is untouched. Floor plans are not included in links; share a bundle file instead.</span>
   <button id="roReturn" class="primary" type="button">Return to my map</button>
   <button id="roImport" type="button" aria-describedby="roImportNote">Import as my copy</button>
   <span id="roImportNote" class="ro-note"><strong id="roReplaces"></strong> A copy is kept so you can restore it (Import and export panel); Undo is also available for 15 seconds.</span>
@@ -267,6 +267,7 @@
   </form>
   <div id="shChoose" hidden>
     <p id="shSummary"></p>
+    <p id="shStale" class="msg warnline" hidden></p>
     <p id="shReplaces" class="msg warnline"></p>
     <p class="hint">View-only shows the map without saving anything. Importing replaces the map saved in this browser. A copy of your current map is kept so you can restore it from the Import and export panel, and Undo works for 15 seconds. Your floor plans are kept.</p>
     <div class="actions">

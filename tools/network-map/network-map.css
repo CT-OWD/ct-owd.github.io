@@ -209,6 +209,7 @@ body.ro, body.framed { grid-template-rows: auto auto 1fr; }
   background: var(--accent); color: var(--on-accent);
 }
 #roBanner button { border-color: var(--on-accent); }
+#roWhen { font-weight: 600; }
 #roBanner .ro-note { font-size: 12.5px; flex: 1 1 100%; opacity: .95; }
 fieldset.share { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px 10px; margin: 0; display: grid; gap: 8px; min-width: 0; }
 fieldset.share legend { font-weight: 600; padding: 0 6px; }

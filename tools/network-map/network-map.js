@@ -1885,7 +1885,7 @@ function scalePlanAt(p, factor, cx, cy0) {
 })();
 
 /* ---------- Share links ----------
-   Link = <page URL>#s=<prefix>.<base64url payload>. The payload is the map as JSON (the export shape), compressed with
+   Link = <page URL>#s=<prefix>.<base64url payload>. The payload is the map as JSON (the export shape, plus "c" = creation time in epoch seconds), compressed with
    deflate-raw. "v1." = plain; "e1." = salt(16) + iv(12) + AES-GCM ciphertext of the compressed bytes, key from
    PBKDF2-SHA256. Everything lives in the fragment, which browsers never send to a server. */
 const SHARE = { WARN_LEN: 2000, MAX_LINK: 100000, MAX_PAYLOAD: 150000, MAX_JSON: 5 * 1024 * 1024,
@@ -1989,8 +1989,29 @@ function shareDocument(o) {
   });
   return { version: 1, devices, links, plans: [] };
 }
+/* Creation time: epoch seconds in the payload field "c" (inside the encrypted part for e1 links). It is self-reported by
+   the sender, not signed, and untrusted on read: only a finite number between 2020-01-01 and now + 1 day is believed. */
+const CREATED_MIN = 1577836800, CREATED_SKEW = 86400;
+function validCreated(v, nowSec) {
+  nowSec = nowSec === undefined ? Date.now() / 1000 : nowSec;
+  return typeof v === "number" && Number.isFinite(v) && v >= CREATED_MIN && v <= nowSec + CREATED_SKEW ? Math.floor(v) : null;
+}
+function describeCreated(sec) {   // viewer's locale and time zone; text only, never HTML
+  const ms = sec * 1000, diff = Date.now() - ms;
+  let abs, rel = "";
+  try { abs = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(ms); } catch { abs = new Date(ms).toISOString(); }
+  try {
+    const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" }), s = Math.max(0, diff) / 1000;
+    rel = s < 60 ? rtf.format(0, "second") : s < 3600 ? rtf.format(-Math.floor(s / 60), "minute") : s < 86400 ? rtf.format(-Math.floor(s / 3600), "hour")
+      : s < 86400 * 30 ? rtf.format(-Math.floor(s / 86400), "day") : s < 86400 * 365 ? rtf.format(-Math.floor(s / (86400 * 30)), "month") : rtf.format(-Math.floor(s / (86400 * 365)), "year");
+  } catch {}
+  return { abs, rel, stale: diff > STALE_DAYS * 86400000 };
+}
+const STALE_DAYS = 30, STALE_TEXT = "This link may be out of date: ask the sender for a newer one.";
 async function buildShareLink(o) {
-  const json = new TextEncoder().encode(JSON.stringify(shareDocument(o)));
+  const doc = shareDocument(o);
+  if (o.created) doc.c = o.created;   // older readers only look at devices and links, so an extra field is harmless
+  const json = new TextEncoder().encode(JSON.stringify(doc));
   const packed = await pump(json, new CompressionStream("deflate-raw"), 0);
   const body = o.pass ? "e1." + toB64u(await encryptBytes(packed, o.pass)) : "v1." + toB64u(packed);
   return location.href.split("#")[0] + "#s=" + body;
@@ -2046,15 +2067,17 @@ function invalidateShare() {
         $("sh_pass").focus(); return;
       }
       msg("data_msg", pass ? "Encrypting in your browser. This takes a moment..." : "Creating link...");
-      const link = await buildShareLink({ noIp: $("sh_noip").checked, noNotes: $("sh_nonotes").checked, pass });
+      const created = validCreated(Math.floor(Date.now() / 1000));
+      const link = await buildShareLink({ noIp: $("sh_noip").checked, noNotes: $("sh_nonotes").checked, pass, created });
+      const when = created ? " Link created " + describeCreated(created).abs + " from the map as it is now; later changes won't appear in this link." : "";
       if (link.length > SHARE.MAX_LINK) {
         shLen("The link would be " + nfmt(link.length) + " characters, over the " + nfmt(SHARE.MAX_LINK) + " limit.", true);
         msg("data_msg", "This map is too large for a share link. Browsers and apps can't reliably handle links this long. Omit notes or IP addresses to shrink it, or use Export JSON and send the file instead.", true);
         return;
       }
       $("sh_link").value = link; $("sh_copy").disabled = false;
-      if (link.length > SHARE.WARN_LEN) shLen("Link length: " + nfmt(link.length) + " characters. Some chat and email apps cut links longer than about " + nfmt(SHARE.WARN_LEN) + " characters, which would break it. Test it before relying on it, or use Export JSON.", true);
-      else shLen("Link length: " + nfmt(link.length) + " characters.");
+      if (link.length > SHARE.WARN_LEN) shLen("Link length: " + nfmt(link.length) + " characters. Some chat and email apps cut links longer than about " + nfmt(SHARE.WARN_LEN) + " characters, which would break it. Test it before relying on it, or use Export JSON." + when, true);
+      else shLen("Link length: " + nfmt(link.length) + " characters." + when);
       msg("data_msg", (pass ? "Encrypted link created. Send the passphrase by a different route than the link." : "Link created. Anyone who has it can read the map.") +
         ($("sh_noip").checked ? " IP addresses were omitted (best effort: check the result)." : "") + ($("sh_nonotes").checked ? " Notes were omitted." : "") + " Floor plans are not included." +
         (location.protocol === "file:" ? " This page is open from a file, so the link only works on this computer." : ""));
@@ -2098,7 +2121,7 @@ async function inflateToState(packed) {
   const d = normalizeState({ devices: raw.devices, links: raw.links });   // untrusted: plans and prefs are never read from a link
   if (!d || (!d.devices.length && !d.links.length)) throw new ShareError("The shared map is empty.");
   if (d.devices.length > SHARE.MAX_DEVICES) throw new ShareError("The shared map is larger than this tool accepts (" + nfmt(SHARE.MAX_DEVICES) + " devices, " + nfmt(SHARE.MAX_LINKS) + " links).");   // links naming unknown devices add devices, so check again
-  return { devices: d.devices, links: d.links };
+  return { devices: d.devices, links: d.links, created: validCreated(raw.c) };
 }
 
 const dlg = $("shareDlg");
@@ -2124,7 +2147,10 @@ function dlgClose() {
 }
 function showChoice(data) {
   pendingData = data;
-  $("shSummary").textContent = "Shared map: " + plural(data.devices.length, "device") + ", " + plural(data.links.length, "link") + ".";
+  const counts = plural(data.devices.length, "device") + ", " + plural(data.links.length, "link") + ".";
+  const c = data.created ? describeCreated(data.created) : null;
+  $("shSummary").textContent = c ? "Shared map from " + c.abs + (c.rel ? " (" + c.rel + ")" : "") + " \u00b7 " + counts : "Shared map: " + counts;
+  $("shStale").hidden = !(c && c.stale); $("shStale").textContent = c && c.stale ? STALE_TEXT : "";
   $("shReplaces").textContent = "Import as my copy: " + replacesText();
   dlgShow("shChoose");
   $("shView").focus();
@@ -2200,6 +2226,9 @@ function enterReadOnly(data) {
     saveBlocked = false; ui.dirty = false; focusNode = null;
     setReadOnlyUi(true);
     $("roReplaces").textContent = replacesText();
+    const c = data.created ? describeCreated(data.created) : null;
+    $("roWhen").hidden = !c;
+    $("roWhen").textContent = c ? "Shared map from " + c.abs + (c.rel ? " (" + c.rel + ")" : "") + "." + (c.stale ? " " + STALE_TEXT : "") : "";
     reconcileForms(); renderPlans(); render({ fit: true }); clearSelection();
     status("View-only: shared map, " + plural(state.devices.length, "device") + ", " + plural(state.links.length, "link") + ". Nothing is saved.");
     msg("data_msg", "");
