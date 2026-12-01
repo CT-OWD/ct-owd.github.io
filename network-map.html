@@ -91,7 +91,8 @@ header h1 { font-size: 16px; margin: 0 8px 0 0; font-weight: 650; letter-spacing
 header details.opts { border: 0; display: contents; }
 header details.opts > summary { display: none; }
 header .opts-body { display: contents; }
-#saveStatus { color: var(--muted); font-size: 13px; margin-left: auto; }
+#saveStatus { color: var(--muted); font-size: 13px; margin-left: auto; min-width: 0; overflow-wrap: anywhere; }
+#undoBtn[hidden] { display: none; }
 #saveStatus.warn { color: var(--warn); }
 #counts { color: var(--muted); font-size: 13px; }
 
@@ -174,15 +175,20 @@ tbody th { color: inherit; font-weight: 400; }
 }
 @media (max-width: 700px) {
   #stage { height: 55vh; height: 55dvh; }
-  header { padding: 8px 10px; gap: 8px 12px; }
-  header h1 { flex: 1 0 auto; }
+  header { padding: 6px 10px; gap: 6px 8px; }
+  header h1 { flex: 1 0 auto; margin: 0; font-size: 15px; }
+  header .seg button { padding: 5px 9px; }
   .ctl input[type="search"] { width: min(170px, 42vw); }
-  header details.opts { display: block; flex: 1 1 100%; border: 0; }
+  header details.opts { display: block; flex: 0 0 auto; border: 0; order: 5; }
+  #fit, #clearAll, #undoBtn { order: 6; padding: 5px 9px; }
+  #counts, #saveStatus { order: 7; font-size: 12px; margin-left: 0; }
+  #saveStatus { flex: 1 1 100%; }
   header details.opts > summary {
     display: inline-flex; gap: 8px; padding: 5px 10px; border: 1px solid var(--control-border);
     border-radius: 6px; background: var(--surface); font-weight: 500;
   }
-  header .opts-body { display: flex; flex-wrap: wrap; gap: 8px 14px; padding-top: 8px; }
+  header .opts-body { display: flex; flex-wrap: wrap; gap: 8px 14px; padding-top: 8px; position: absolute; left: 0; right: 0; z-index: 20; padding: 10px; background: var(--surface); border-bottom: 1px solid var(--line); box-shadow: 0 6px 12px rgba(0,0,0,.15); }
+  header { position: relative; }
 }
 @media (pointer: coarse) {
   button, input, select, summary { min-height: 44px; }
@@ -212,6 +218,9 @@ h2.sel:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     <button data-view="logical" aria-pressed="false">Logical</button>
     <button data-view="both" aria-pressed="false">Both</button>
   </div>
+  <details class="opts" id="hdrOptions" open>
+    <summary>Options</summary>
+    <div class="opts-body">
   <label class="ctl">Find <input id="search" type="search" placeholder="Name, IP, site or model, then Enter"></label>
   <span id="searchMsg" role="status" aria-live="polite" class="ctl"></span>
   <label class="ctl">VLAN <input id="vlan" class="vlan" type="text" aria-describedby="vlanHint" placeholder="e.g. 20 or 10-20"></label>
@@ -225,9 +234,6 @@ h2.sel:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     </select>
   </label>
   <button id="relayout">Rearrange</button>
-  <details class="opts" id="hdrOptions" open>
-    <summary>Options</summary>
-    <div class="opts-body">
   <label class="ctl"><input id="groupSites" type="checkbox"> Group by site</label>
   <label class="ctl"><input id="showPorts" type="checkbox" checked> Port tags</label>
   <label class="ctl"><input id="showSpeed" type="checkbox"> Speeds</label>
@@ -238,6 +244,7 @@ h2.sel:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   <button id="fit">Fit</button>
   <button class="danger" id="clearAll">Clear map</button>
   <span id="counts"></span>
+  <button id="undoBtn" class="primary" hidden>Undo</button>
   <span id="saveStatus" role="status"></span>
 </header>
 
@@ -462,6 +469,49 @@ function newId() {
   do { id = "L" + (idCounter++); } while (lnk(id));
   return id;
 }
+/* ---------- Undo (one in-memory snapshot) ---------- */
+let undoSnap = null, undoTimer = null, undoGuard = false;
+function clearUndo() {
+  undoSnap = null; clearTimeout(undoTimer); undoTimer = null;
+  const b = $("undoBtn"); if (b) b.hidden = true;
+}
+function takeSnapshot(label) {
+  try { savePositions(); } catch {}
+  undoSnap = {
+    label, state: JSON.parse(JSON.stringify(state)), plans: JSON.parse(JSON.stringify(plans)), imgs: new Map(planImgs),
+    cyView: null
+  };
+  // The edit that follows calls setDirty(); keep this snapshot through that one call (and any in the same tick).
+  undoGuard = true; setTimeout(() => { undoGuard = false; }, 0);
+  const b = $("undoBtn");
+  b.textContent = "Undo"; b.setAttribute("aria-label", "Undo: " + label); b.title = "Undo: " + label + " (Ctrl+Z)";
+  b.hidden = false;
+  clearTimeout(undoTimer); undoTimer = setTimeout(clearUndo, 15000);
+}
+function doUndo() {
+  const snap = undoSnap;
+  if (!snap) return false;
+  clearUndo(); undoGuard = false;
+  stopPlanEdit();
+  const planIdsNow = plans.map(p => p.id).join("|"), planIdsThen = snap.plans.map(p => p.id).join("|");
+  state = snap.state; plans = snap.plans;
+  planImgs.clear(); snap.imgs.forEach((v, k) => planImgs.set(k, v));
+  if (planIdsNow !== planIdsThen) {
+    idb.clear().then(() => Promise.all([...planImgs].map(([k, v]) => idb.put(k, v)))).catch(() => {});
+  }
+  saveBlocked = false; focusNode = null;
+  reconcileForms(); renderPlans(); render(); clearSelection(); saveNow();
+  status("Undone: " + snap.label);
+  return true;
+}
+$("undoBtn").onclick = () => doUndo();
+document.addEventListener("keydown", e => {
+  if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== "z" || !undoSnap) return;
+  const t = e.target;
+  if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+  e.preventDefault(); doUndo();
+});
+
 /* ---------- Autosave (browser localStorage) ---------- */
 const STORE_KEY = "network-map:v1";
 const storage = (() => {
@@ -473,6 +523,7 @@ function status(text, warn) { $("saveStatus").textContent = text; $("saveStatus"
 const clock = t => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 let saveBlocked = false;   // set when stored data was unreadable; cleared on the user's next action
 function setDirty() {
+  if (undoGuard) undoGuard = false; else clearUndo();
   saveBlocked = false;
   ui.dirty = true;
   clearTimeout(saveTimer);
@@ -490,7 +541,7 @@ function saveNow() {
       prefs: { view: ui.view, layout: ui.layout, groupSites: ui.groupSites, showPorts: ui.showPorts, showSpeed: ui.showSpeed, showTentative: ui.showTentative }
     }));
     ui.dirty = false;
-    status("Saved in this browser at " + clock(now));
+    status("Saved " + clock(now));
     if ($("data_msg").dataset.quota) { $("data_msg").dataset.quota = ""; msg("data_msg", ""); }
   } catch (err) {
     status("Autosave failed (browser storage may be full). Export JSON to keep changes.", true);
@@ -517,7 +568,7 @@ function loadSaved() {
     ui.showSpeed = !!p.showSpeed; $("showSpeed").checked = ui.showSpeed;
     ui.showTentative = p.showTentative !== false; $("showTentative").checked = ui.showTentative;
     render({ fit: true });
-    status(d.savedAt ? "Restored from this browser, last saved " + new Date(d.savedAt).toLocaleString() : "Restored from this browser");
+    status(d.savedAt ? "Restored, saved " + new Date(d.savedAt).toLocaleString([], { dateStyle: "short", timeStyle: "short" }) : "Restored from this browser");
     return true;
   } catch (err) {
     try { if (raw) storage.setItem(STORE_KEY + ":corrupt", raw); } catch {}
@@ -684,6 +735,7 @@ function visibleLinks() {
 }
 
 function render(opts = {}) {
+  if (curLayout) { try { curLayout.stop(); } catch {} curLayout = null; }
   const c = palette();
   const els = [];
   rebuildIndex();
@@ -744,8 +796,12 @@ function placeNewDevices() {
   });
 }
 
+let curLayout = null;
+const BIG_MAP = 300;
 function runLayout(name, markDirty) {
+  if (curLayout) { try { curLayout.stop(); } catch {} curLayout = null; }
   if (!cy.nodes().length) return;
+  const big = cy.nodes().length > BIG_MAP;
   let o;
   if (name === "breadthfirst") {
     const leaves = cy.nodes().filter(n => !n.isParent());
@@ -758,12 +814,29 @@ function runLayout(name, markDirty) {
     o = { name: "grid", avoidOverlap: true, spacingFactor: 1.2 };
   } else {
     o = { name: "cose", idealEdgeLength: () => 140, nodeRepulsion: () => 1000000, nodeOverlap: 40, edgeElasticity: () => 60,
-          gravity: 0.25, numIter: 2500, componentSpacing: 120, nestingFactor: 1.2, randomize: true };
+          gravity: 0.25, numIter: big ? 600 : 2500, componentSpacing: 120, nestingFactor: 1.2, randomize: true };
   }
-  o.animate = false; o.padding = 40; o.fit = true;
+  // Large force-directed layouts run in animation frames so the page stays responsive.
+  const incremental = big && name !== "breadthfirst" && name !== "concentric" && name !== "grid";
+  o.animate = incremental ? true : false; o.padding = 40; o.fit = true;
+  if (incremental) { o.refresh = 30; o.animationDuration = 0; }
   const layout = cy.layout(o);
-  layout.one("layoutstop", () => { savePositions(); if (markDirty) setDirty(); });
-  layout.run();
+  curLayout = layout;
+  const prevText = $("saveStatus").textContent, prevWarn = $("saveStatus").classList.contains("warn");
+  let done = false;
+  const finish = () => {
+    if (done) return; done = true;
+    if (curLayout === layout) curLayout = null;
+    savePositions();
+    if (markDirty) setDirty();
+    else if (big && $("saveStatus").textContent === "Laying out\u2026") status(prevText, prevWarn);
+  };
+  layout.one("layoutstop", finish);
+  if (big) {
+    status("Laying out\u2026");
+    // let the status paint before the (partly synchronous) setup work begins
+    setTimeout(() => { if (curLayout === layout) layout.run(); }, 30);
+  } else layout.run();
 }
 
 function savePositions() {
@@ -807,7 +880,7 @@ function applyFocus() {
 
 cy.on("tap", "node", e => {
   const n = e.target;
-  if (n.isParent()) return;
+  if (n.isParent()) { focusNode = null; cy.$(":selected").unselect(); applyFocus(); clearSelection(); return; }
   focusNode = n.data("name"); applyFocus(); showDevice(focusNode);
 });
 cy.on("tap", "edge", e => { focusNode = null; applyFocus(); showLink(e.target.data("lid")); });
@@ -882,6 +955,7 @@ function showDevice(name, opts) {
   $("sel_del").onclick = () => {
     const n = state.links.filter(l => l.a === name || l.b === name).length;
     if (!confirm(`Delete ${name}${n ? ` and its ${n} link${n > 1 ? "s" : ""}` : ""}?`)) return;
+    takeSnapshot("delete device " + name);
     state.links = state.links.filter(l => l.a !== name && l.b !== name);
     state.devices = state.devices.filter(x => x.name !== name);
     focusNode = null; reconcileForms(); setDirty(); render(); clearSelection();
@@ -925,6 +999,7 @@ function showLink(id, opts) {
   };
   $("sel_del").onclick = () => {
     if (!confirm(`Delete link ${l.a} ${l.a_port || ""} to ${l.b} ${l.b_port || ""}?`)) return;
+    takeSnapshot("delete link");
     state.links = state.links.filter(x => x.id !== id);
     reconcileForms(); setDirty(); render(); clearSelection();
   };
@@ -1145,13 +1220,14 @@ function renderOutage() {
   const btn = $("allOnline");
   if (btn) btn.onclick = () => {
     if (!confirm(`Mark ${n} device${n > 1 ? "s" : ""} online?`)) return;
+    takeSnapshot("mark all online");
     state.devices.forEach(d => d.status = "online"); setDirty(); render();
   };
   wireLinks($("outageBody"));
 }
 function updateCounts() {
   const vis = visibleLinks().length;
-  $("counts").textContent = `${state.devices.length} devices, ${vis} of ${state.links.length} links shown`;
+  $("counts").textContent = `${state.devices.length} devices, ${vis}/${state.links.length} links`;
   $("cy").setAttribute("aria-label", `Network diagram: ${state.devices.length} devices, ${vis} of ${state.links.length} links shown. The Devices list in the side panel is a keyboard-accessible alternative.`);
 }
 function renderDeviceList() {
@@ -1225,25 +1301,34 @@ function parseCsv(text) {
   return rows.slice(1).map(r => Object.fromEntries(head.map((h, i) => [h, (r[i] || "").trim()])));
 }
 
-$("exJson").onclick = () => {
+function guarded(label, fn) {
+  return async () => {
+    try { await fn(); }
+    catch (err) { msg("data_msg", label + " failed: " + ((err && err.message) || err), true); }
+  };
+}
+$("exJson").onclick = guarded("JSON export", () => {
   savePositions();
   const planOut = plans.map(p => ({ ...p, image: planImgs.get(p.id) || null }));
   download(`network-map-${stamp()}.json`, JSON.stringify({ version: 1, ...state, plans: planOut }, null, 2), "application/json");
   msg("data_msg", "Exported JSON.");
-};
-$("exLinks").onclick = () => {
+});
+$("exLinks").onclick = guarded("Links CSV export", () => {
   const rows = state.links.map(l => ({ a_device: l.a, a_port: l.a_port, b_device: l.b, b_port: l.b_port,
     layer: l.layer, type: l.media, speed: l.speed, vlans: l.vlans, tentative: l.tentative ? "yes" : "no", notes: l.notes }));
   download(`links-${stamp()}.csv`, toCsv(["a_device", "a_port", "b_device", "b_port", "layer", "type", "speed", "vlans", "tentative", "notes"], rows), "text/csv");
-};
-$("exDevs").onclick = () => {
+});
+$("exDevs").onclick = guarded("Devices CSV export", () => {
   download(`devices-${stamp()}.csv`, toCsv(["name", "type", "site", "model", "mgmt_ip", "status", "notes"], state.devices.map(d => ({ ...d, status: stOf(d) }))), "text/csv");
-};
+});
 $("exPng").onclick = async () => {
+  try {
   const name = `network-map-${ui.view}-${stamp()}.png`;
   const vis = plans.filter(p => p.visible && planImgs.get(p.id));
-  if (!vis.length) { download(name, cy.png({ output: "blob", full: true, scale: 2, bg: palette().surface })); return; }
-  try {
+  if (!vis.length) {
+    if (!cy.elements().length) throw new Error("There is nothing to export yet.");
+    download(name, cy.png({ output: "blob", full: true, scale: 2, bg: palette().surface })); return;
+  }
     const hasEls = cy.elements().length > 0;
     const ebb = hasEls ? cy.elements().boundingBox() : null;
     const u = hasEls ? { x1: ebb.x1, y1: ebb.y1, x2: ebb.x2, y2: ebb.y2 } : { x1: Infinity, y1: Infinity, x2: -Infinity, y2: -Infinity };
@@ -1270,7 +1355,7 @@ $("exPng").onclick = async () => {
       const g = await loadImage(cy.png({ output: "base64uri", full: true, scale: S }));
       ctx.drawImage(g, (ebb.x1 - u.x1 + pad) * S, (ebb.y1 - u.y1 + pad) * S, ebb.w * S, ebb.h * S);
     }
-    canvas.toBlob(b => download(name, b), "image/png");
+    canvas.toBlob(b => { try { if (!b) throw new Error("The image was too large for this browser."); download(name, b); } catch (err) { msg("data_msg", "PNG export failed: " + err.message, true); } }, "image/png");
   } catch (err) {
     msg("data_msg", "PNG export failed: " + err.message, true);
   }
@@ -1287,6 +1372,7 @@ $("importFile").onchange = async e => {
       const data = normalizeState(rawData);
       if (!data) throw new Error("The JSON needs devices and links arrays.");
       if (state.devices.length && !confirm("Replace the current map with this file?")) return;
+      takeSnapshot("JSON import");
       const dropD = rawData.devices.length - data.devices.length, dropL = rawData.links.length - data.links.length;
       state = { devices: data.devices, links: data.links };
       if (Array.isArray(rawData.plans)) await replacePlansFromJson(rawData.plans);
@@ -1298,6 +1384,7 @@ $("importFile").onchange = async e => {
       if (!rows.length) throw new Error("The CSV has no data rows.");
       const keys = Object.keys(rows[0]);
       if (keys.includes("a_device") && keys.includes("b_device")) {
+        takeSnapshot("links CSV import");
         let added = 0, newDevs = 0, skipped = 0, dupes = 0;
         const key = l => [l.a, l.a_port, l.b, l.b_port, l.layer].map(x => String(x).toLowerCase()).join("\u0001");
         const seen = new Set(state.links.map(key));
@@ -1319,6 +1406,7 @@ $("importFile").onchange = async e => {
         setDirty(); render({ fit: !!newDevs });
         msg("data_msg", `Added ${added} links and ${newDevs} new devices.` + (dupes ? ` Skipped ${dupes} duplicate link${dupes === 1 ? "" : "s"}.` : "") + (skipped ? ` Skipped ${skipped} invalid row${skipped === 1 ? "" : "s"}.` : ""));
       } else if (keys.includes("name")) {
+        takeSnapshot("devices CSV import");
         let added = 0, updated = 0;
         rows.forEach(r => {
           if (!r.name) return;
@@ -1343,6 +1431,7 @@ $("loadSample").onclick = () => {
 };
 $("clearAll").onclick = () => {
   if ((state.devices.length || plans.length) && !confirm("Clear every device, link, and floor plan? The copy saved in this browser is cleared too. Export JSON first if you want a backup.")) return;
+  takeSnapshot("clear map");
   state = { devices: [], links: [] }; saveBlocked = false;
   stopPlanEdit(); plans = []; planImgs.clear(); idb.clear().catch(() => {}); renderPlans();
   focusNode = null; ui.vlan = ""; $("vlan").value = ""; $("search").value = "";
@@ -1490,34 +1579,36 @@ function loadPdfJs() {
     document.head.appendChild(sc);
   }));
 }
-const MAX_PX = 3000;
+const MAX_PX = 2000;
 async function fileToPlanImage(file) {
-  let src, w, h;
-  if (/pdf$/i.test(file.type) || /\.pdf$/i.test(file.name)) {
-    const lib = await loadPdfJs();
-    const pdf = await lib.getDocument({ data: await file.arrayBuffer() }).promise;
-    const page = await pdf.getPage(1);
-    const v1 = page.getViewport({ scale: 1 });
-    const vp = page.getViewport({ scale: Math.min(5, MAX_PX / Math.max(v1.width, v1.height)) });
-    src = document.createElement("canvas");
-    src.width = Math.round(vp.width); src.height = Math.round(vp.height);
-    const c = src.getContext("2d");
-    c.fillStyle = "#fff"; c.fillRect(0, 0, src.width, src.height);
-    await page.render({ canvasContext: c, viewport: vp }).promise;
-    w = src.width; h = src.height;
-  } else {
-    const url = URL.createObjectURL(file);
-    try { src = await loadImage(url); } finally { setTimeout(() => URL.revokeObjectURL(url), 1000); }
-    w = src.naturalWidth || 1600; h = src.naturalHeight || 1200;
-  }
-  const k = Math.min(1, MAX_PX / Math.max(w, h));
+  // One canvas, one toDataURL pass. The format follows the source: photos stay JPEG, drawings and PDFs stay PNG.
   const canvas = document.createElement("canvas");
-  canvas.width = Math.round(w * k); canvas.height = Math.round(h * k);
+  const isPdf = /pdf$/i.test(file.type) || /\.pdf$/i.test(file.name);
   const ctx = canvas.getContext("2d");
-  ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, canvas.width, canvas.height);
-  ctx.drawImage(src, 0, 0, canvas.width, canvas.height);
-  const png = canvas.toDataURL("image/png"), jpg = canvas.toDataURL("image/jpeg", 0.88);
-  return { dataUrl: png.length <= jpg.length ? png : jpg, w: canvas.width, h: canvas.height };
+  try {
+    if (isPdf) {
+      const lib = await loadPdfJs();
+      const pdf = await lib.getDocument({ data: await file.arrayBuffer() }).promise;
+      const page = await pdf.getPage(1);
+      const v1 = page.getViewport({ scale: 1 });
+      const vp = page.getViewport({ scale: Math.min(5, MAX_PX / Math.max(v1.width, v1.height)) });
+      canvas.width = Math.max(1, Math.round(vp.width)); canvas.height = Math.max(1, Math.round(vp.height));
+      ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+      await page.render({ canvasContext: ctx, viewport: vp }).promise;
+    } else {
+      const url = URL.createObjectURL(file);
+      let img;
+      try { img = await loadImage(url); } finally { setTimeout(() => URL.revokeObjectURL(url), 1000); }
+      const w = img.naturalWidth || 1600, h = img.naturalHeight || 1200;
+      const k = Math.min(1, MAX_PX / Math.max(w, h));
+      canvas.width = Math.max(1, Math.round(w * k)); canvas.height = Math.max(1, Math.round(h * k));
+      ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    }
+    const jpeg = /^image\/(jpeg|webp)$/i.test(file.type);
+    const dataUrl = jpeg ? canvas.toDataURL("image/jpeg", 0.85) : canvas.toDataURL("image/png");
+    return { dataUrl, w: canvas.width, h: canvas.height };
+  } finally { canvas.width = canvas.height = 0; }
 }
 
 $("planFile").onchange = async e => {
@@ -1709,7 +1800,7 @@ clearDeviceForm();
 if (!loadSaved()) {
   loadSample();
   if (loadSavedError) { status(loadSavedError, true); msg("data_msg", loadSavedError, true); }
-  else status(storage ? "Showing the sample map. Your changes save automatically in this browser."
+  else status(storage ? "Sample map. Changes autosave in this browser."
                  : "Autosave isn't available here. Export JSON to keep changes.", !storage);
 }
 })();
