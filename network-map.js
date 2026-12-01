@@ -50,7 +50,7 @@ function palette() {
 
 /* ---------- State ---------- */
 let state = { devices: [], links: [] };
-const ui = { view: "physical", vlan: "", layout: "cose", groupSites: false, showPorts: true, showSpeed: false, showTentative: true, outageFocus: false, dirty: false };
+const ui = { view: "physical", vlan: "", layout: "cose", groupSites: false, showPorts: true, showSpeed: false, showTentative: true, exportLegend: true, outageFocus: false, dirty: false };
 const STATUS = { online: "Online", offline: "Offline", unknown: "Unknown" };
 const stOf = d => (d && STATUS[d.status]) ? d.status : "online";
 let idCounter = 1;
@@ -154,7 +154,7 @@ function saveNow() {
     const now = Date.now();
     storage.setItem(STORE_KEY, JSON.stringify({
       version: 1, savedAt: now, devices: state.devices, links: state.links, plans,
-      prefs: { view: ui.view, layout: ui.layout, groupSites: ui.groupSites, showPorts: ui.showPorts, showSpeed: ui.showSpeed, showTentative: ui.showTentative }
+      prefs: { view: ui.view, layout: ui.layout, groupSites: ui.groupSites, showPorts: ui.showPorts, showSpeed: ui.showSpeed, showTentative: ui.showTentative, exportLegend: ui.exportLegend }
     }));
     ui.dirty = false;
     status("Saved " + clock(now));
@@ -183,6 +183,7 @@ function loadSaved() {
     ui.showPorts = p.showPorts !== false; $("showPorts").checked = ui.showPorts;
     ui.showSpeed = !!p.showSpeed; $("showSpeed").checked = ui.showSpeed;
     ui.showTentative = p.showTentative !== false; $("showTentative").checked = ui.showTentative;
+    ui.exportLegend = p.exportLegend !== false; $("exLegend").checked = ui.exportLegend;
     render({ fit: true });
     status(d.savedAt ? "Restored, saved " + new Date(d.savedAt).toLocaleString([], { dateStyle: "short", timeStyle: "short" }) : "Restored from this browser");
     return true;
@@ -947,25 +948,159 @@ function refreshLists() {
   $("deviceList").innerHTML = names.map(n => `<option value="${esc(n)}">`).join("");
   $("siteList").innerHTML = sites.map(s => `<option value="${esc(s)}">`).join("");
 }
-function renderLegend() {
+/* Legend source of truth, shared by the on-screen legend (SVG) and the PNG export (canvas).
+   Each item is plain data: {kind, label, ...}. `screen: false` items appear in the export only. */
+function legendSections(hasPlan) {
   const c = palette();
   const layers = ui.view === "both" ? ["physical", "logical"] : [ui.view];
-  const used = new Set(visibleLinks().map(l => l.layer + ":" + l.media));
-  const rows = [];
+  const links = visibleLinks();
+  const used = new Set(links.map(l => l.layer + ":" + l.media));
+  const linkItems = [];
   layers.forEach(layer => Object.entries(MEDIA[layer]).forEach(([k, v]) => {
     if (!used.has(layer + ":" + k)) return;
-    const dash = layer === "logical" ? 'stroke-dasharray="5 3"' : (k === "wireless" ? 'stroke-dasharray="1.5 3"' : "");
-    rows.push(`<div class="row"><svg width="28" height="8" aria-hidden="true"><line x1="0" y1="4" x2="28" y2="4" stroke="${c.media[k] || c.media.other}" stroke-width="3" ${dash}/></svg>${v}${layer === "logical" && ui.view === "both" ? " (logical)" : ""}</div>`);
+    const dash = layer === "logical" ? [5, 3] : (k === "wireless" ? [1.5, 3] : []);
+    linkItems.push({ kind: "line", color: c.media[k] || c.media.other, dash,
+      label: v + (layer === "logical" && ui.view === "both" ? " (logical)" : "") });
   }));
-  const sw = (svg, text) => rows.push(`<div class="row"><svg width="28" height="14" aria-hidden="true">${svg}</svg>${text}</div>`);
-  if (visibleLinks().some(l => l.tentative))
-    sw(`<line x1="2" y1="7" x2="26" y2="7" stroke="${c.muted}" stroke-width="3" stroke-dasharray="0.1 6" stroke-linecap="round"/><text x="14" y="5" font-size="9" font-weight="700" fill="${c.warn}" text-anchor="middle">?</text>`, "Tentative link");
-  if (state.devices.some(d => stOf(d) === "offline"))
-    sw(`<circle cx="14" cy="7" r="5" fill="${c.line}" stroke="${c.down}" stroke-width="2.5"/>`, "Offline device");
-  if (state.devices.some(d => stOf(d) === "unknown"))
-    sw(`<circle cx="14" cy="7" r="5" fill="none" stroke="${c.warn}" stroke-width="2.5" stroke-dasharray="2.5 2"/>`, "Status unknown");
+  if (links.some(l => l.tentative)) linkItems.push({ kind: "tentative", label: "Tentative link" });
+  const statusItems = [];
+  const sts = new Set(state.devices.map(stOf));
+  if (sts.has("online")) statusItems.push({ kind: "status", st: "online", screen: false, label: "Online (filled with device colour)" });
+  if (sts.has("offline")) statusItems.push({ kind: "status", st: "offline", label: "Offline device" });
+  if (sts.has("unknown")) statusItems.push({ kind: "status", st: "unknown", label: "Status unknown" });
+  const typeItems = Object.entries(TYPES).filter(([k]) => state.devices.some(d => (TYPES[d.type] ? d.type : "other") === k))
+    .map(([k, v]) => ({ kind: "shape", shape: SHAPES[k], tk: k, color: c.type[k] || c.type.other, screen: false, label: v }));
+  const planItems = hasPlan ? [{ kind: "plan", screen: false, label: "Floor plan (background image)" }] : [];
+  return [
+    { title: "Devices", items: typeItems }, { title: "Links", items: linkItems },
+    { title: "Status", items: statusItems }, { title: "Background", items: planItems }
+  ];
+}
+function legendSvg(it) {
+  const c = palette();
+  if (it.kind === "line")
+    return `<svg width="28" height="8" aria-hidden="true"><line x1="0" y1="4" x2="28" y2="4" stroke="${it.color}" stroke-width="3" ${it.dash.length ? `stroke-dasharray="${it.dash.join(" ")}"` : ""}/></svg>`;
+  const wrap = inner => `<svg width="28" height="14" aria-hidden="true">${inner}</svg>`;
+  if (it.kind === "tentative")
+    return wrap(`<line x1="2" y1="7" x2="26" y2="7" stroke="${c.muted}" stroke-width="3" stroke-dasharray="0.1 6" stroke-linecap="round"/><text x="14" y="5" font-size="9" font-weight="700" fill="${c.warn}" text-anchor="middle">?</text>`);
+  if (it.st === "offline") return wrap(`<circle cx="14" cy="7" r="5" fill="${c.line}" stroke="${c.down}" stroke-width="2.5"/>`);
+  return wrap(`<circle cx="14" cy="7" r="5" fill="none" stroke="${c.warn}" stroke-width="2.5" stroke-dasharray="2.5 2"/>`);
+}
+function renderLegend() {
+  const rows = [];
+  legendSections(false).forEach(sec => sec.items.forEach(it => {
+    if (it.screen === false) return;
+    rows.push(`<div class="row">${legendSvg(it)}${esc(it.label)}</div>`);
+  }));
   $("legend").innerHTML = rows.join("");
   $("legend").style.display = rows.length ? "grid" : "none";
+}
+/* Canvas drawing of one legend icon, centred on (cx, cy) in a 28x16 cell. */
+function shapePath(ctx, shape, cx, cy, tk) {
+  const w = tk === "patch-panel" ? 24 : tk === "wan" ? 22 : 14, h = tk === "patch-panel" ? 6 : tk === "wan" ? 14 : 14;
+  const x = cx - w / 2, y = cy - h / 2;
+  ctx.beginPath();
+  if (shape === "ellipse") ctx.ellipse(cx, cy, w / 2, h / 2, 0, 0, Math.PI * 2);
+  else if (shape === "round-rectangle" || shape === "barrel") ctx.roundRect(x, y, w, h, shape === "barrel" ? 6 : 3);
+  else if (shape === "octagon") {
+    const k = w * 0.3;
+    [[x + k, y], [x + w - k, y], [x + w, y + k], [x + w, y + h - k], [x + w - k, y + h], [x + k, y + h], [x, y + h - k], [x, y + k]]
+      .forEach(([px, py], i) => i ? ctx.lineTo(px, py) : ctx.moveTo(px, py));
+  } else if (shape === "triangle") { ctx.moveTo(cx, y); ctx.lineTo(x + w, y + h); ctx.lineTo(x, y + h); }
+  else if (shape === "diamond") { ctx.moveTo(cx, y - 1); ctx.lineTo(x + w + 1, cy); ctx.lineTo(cx, y + h + 1); ctx.lineTo(x - 1, cy); }
+  else ctx.rect(x, y, w, h);
+  ctx.closePath();
+}
+function drawLegendIcon(ctx, it, cx, cy, c) {
+  ctx.save();
+  ctx.lineCap = "butt"; ctx.setLineDash([]);
+  if (it.kind === "line") {
+    ctx.strokeStyle = it.color; ctx.lineWidth = 3; ctx.setLineDash(it.dash);
+    ctx.beginPath(); ctx.moveTo(cx - 14, cy); ctx.lineTo(cx + 14, cy); ctx.stroke();
+  } else if (it.kind === "tentative") {
+    ctx.strokeStyle = c.muted; ctx.lineWidth = 3; ctx.lineCap = "round"; ctx.setLineDash([0.1, 6]);
+    ctx.beginPath(); ctx.moveTo(cx - 12, cy + 1); ctx.lineTo(cx + 12, cy + 1); ctx.stroke();
+    ctx.setLineDash([]); ctx.fillStyle = c.warn; ctx.font = `700 10px ${FONT}`; ctx.textAlign = "center"; ctx.textBaseline = "alphabetic";
+    ctx.fillText("?", cx, cy - 1);
+  } else if (it.kind === "status") {
+    ctx.beginPath(); ctx.arc(cx, cy, 5, 0, Math.PI * 2);
+    if (it.st === "online") { ctx.fillStyle = c.type.other; ctx.fill(); ctx.strokeStyle = c.surface; ctx.lineWidth = 1; ctx.stroke(); }
+    else if (it.st === "offline") { ctx.fillStyle = c.line; ctx.fill(); ctx.strokeStyle = c.down; ctx.lineWidth = 2.5; ctx.stroke(); }
+    else { ctx.strokeStyle = c.warn; ctx.lineWidth = 2.5; ctx.setLineDash([2.5, 2]); ctx.stroke(); }
+  } else if (it.kind === "shape") {
+    shapePath(ctx, it.shape, cx, cy, it.tk);
+    ctx.fillStyle = it.color; ctx.fill(); ctx.strokeStyle = c.muted; ctx.lineWidth = 1; ctx.stroke();
+  } else if (it.kind === "plan") {
+    ctx.fillStyle = c.line; ctx.globalAlpha = 0.5; ctx.fillRect(cx - 12, cy - 7, 24, 14); ctx.globalAlpha = 1;
+    ctx.strokeStyle = c.muted; ctx.lineWidth = 1; ctx.strokeRect(cx - 11.5, cy - 6.5, 23, 13);
+  }
+  ctx.restore();
+}
+function wrapLines(ctx, text, maxW) {
+  const lines = []; let cur = "";
+  for (const word of String(text).split(/\s+/)) {
+    let w = word;
+    while (ctx.measureText(w).width > maxW && w.length > 1) {   // break an over-long single word
+      let n = w.length - 1;
+      while (n > 1 && ctx.measureText(w.slice(0, n)).width > maxW) n--;
+      if (cur) { lines.push(cur); cur = ""; }
+      lines.push(w.slice(0, n)); w = w.slice(n);
+    }
+    const t = cur ? cur + " " + w : w;
+    if (cur && ctx.measureText(t).width > maxW) { lines.push(cur); cur = w; } else cur = t;
+  }
+  if (cur) lines.push(cur);
+  return lines.length ? lines : [""];
+}
+/* Lay out the export legend for a given width (CSS px). Returns {height, draw(ctx, offsetY)}. */
+function layoutExportLegend(width, hasPlan, info) {
+  const c = palette();
+  const m = document.createElement("canvas").getContext("2d");
+  const pad = 16, gap = 18, icon = 36, lh = 15, rowGap = 6;
+  const font = `12px ${FONT}`, head = `700 12px ${FONT}`;
+  m.font = font;
+  const secs = legendSections(hasPlan).filter(s => s.items.length);
+  const inner = Math.max(120, width - pad * 2);
+  const colMax = Math.min(240, inner);
+  let colW = 0;
+  secs.forEach(s => s.items.forEach(it => { colW = Math.max(colW, Math.min(colMax, icon + m.measureText(it.label).width)); }));
+  colW = Math.ceil(colW);
+  const cols = Math.max(1, Math.floor((inner + gap) / (colW + gap)));
+  let y = pad;
+  const out = [];
+  m.font = `700 16px ${FONT}`;
+  const titleLines = wrapLines(m, info.title, inner);
+  titleLines.forEach(t => { out.push({ t, x: pad, y: y + 14, font: `700 16px ${FONT}`, color: c.ink }); y += 20; });
+  m.font = font;
+  wrapLines(m, info.sub, inner).forEach(t => { out.push({ t, x: pad, y: y + 11, font, color: c.muted }); y += lh; });
+  y += 8;
+  secs.forEach(sec => {
+    out.push({ t: sec.title.toUpperCase(), x: pad, y: y + 10, font: head, color: c.muted });
+    y += lh + 3;
+    for (let i = 0; i < sec.items.length; i += cols) {
+      const row = sec.items.slice(i, i + cols).map(it => ({ it, lines: wrapLines(m, it.label, colW - icon) }));
+      const h = Math.max(18, ...row.map(r => r.lines.length * lh));
+      row.forEach((r, j) => {
+        const x = pad + j * (colW + gap);
+        out.push({ icon: r.it, cx: x + 14, cy: y + h / 2 });
+        r.lines.forEach((t, k) => out.push({ t, x: x + icon, y: y + (h - r.lines.length * lh) / 2 + k * lh + 11, font, color: c.ink }));
+      });
+      y += h + rowGap;
+    }
+    y += 6;
+  });
+  const height = Math.ceil(y + pad - 6);
+  return { height, draw(ctx, top) {
+    ctx.save(); ctx.translate(0, top);
+    ctx.fillStyle = c.bg; ctx.fillRect(0, 0, width, height);
+    ctx.fillStyle = c.line; ctx.fillRect(0, 0, width, 1.5);
+    ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+    out.forEach(o => {
+      if (o.icon) drawLegendIcon(ctx, o.icon, o.cx, o.cy, c);
+      else { ctx.font = o.font; ctx.fillStyle = o.color; ctx.fillText(o.t, o.x, o.y); }
+    });
+    ctx.restore();
+  } };
 }
 
 /* ---------- Import / export ---------- */
@@ -1156,13 +1291,14 @@ $("exPdf").onclick = async () => {
 };
 $("exPng").onclick = async () => {
   try {
-  const name = `network-map-${ui.view}-${stamp()}.png`;
-  const vis = plans.filter(p => p.visible && planImgs.get(p.id));
-  if (!vis.length) {
-    if (!cy.elements().length) throw new Error("There is nothing to export yet.");
-    download(name, cy.png({ output: "blob", full: true, scale: 2, bg: palette().surface })); return;
-  }
+    const name = `network-map-${ui.view}-${stamp()}.png`;
+    const vis = plans.filter(p => p.visible && planImgs.get(p.id));
     const hasEls = cy.elements().length > 0;
+    if (!hasEls && !vis.length) throw new Error("There is nothing to export yet.");
+    const withLegend = $("exLegend").checked;
+    if (!vis.length && !withLegend) {
+      download(name, cy.png({ output: "blob", full: true, scale: 2, bg: palette().surface })); return;
+    }
     const ebb = hasEls ? cy.elements().boundingBox() : null;
     const u = hasEls ? { x1: ebb.x1, y1: ebb.y1, x2: ebb.x2, y2: ebb.y2 } : { x1: Infinity, y1: Infinity, x2: -Infinity, y2: -Infinity };
     vis.forEach(p => {
@@ -1171,28 +1307,37 @@ $("exPng").onclick = async () => {
     });
     const pad = 20;
     const mw = u.x2 - u.x1 + pad * 2, mh = u.y2 - u.y1 + pad * 2;
-    const S = Math.min(2, Math.sqrt(60e6 / (mw * mh)), 16000 / Math.max(mw, mh));
+    // The legend is a separate strip below the map. Narrow maps are centred on a wider canvas so the legend has room.
+    const W = withLegend ? Math.max(mw, 380) : mw, x0 = (W - mw) / 2;
+    const leg = withLegend ? layoutExportLegend(W, vis.length > 0, {
+      title: "Network map: " + (ui.view === "both" ? "physical and logical layers" : ui.view + " layer"),
+      sub: `Exported ${stamp()}. ${state.devices.length} device${state.devices.length === 1 ? "" : "s"}, ${visibleLinks().length} link${visibleLinks().length === 1 ? "" : "s"} shown.`
+    }) : null;
+    const H = mh + (leg ? leg.height : 0);
+    const S = Math.min(2, Math.sqrt(60e6 / (W * H)), 16000 / Math.max(W, H));
     const canvas = document.createElement("canvas");
-    canvas.width = Math.ceil(mw * S); canvas.height = Math.ceil(mh * S);
+    canvas.width = Math.ceil(W * S); canvas.height = Math.ceil(H * S);
     const ctx = canvas.getContext("2d");
     ctx.fillStyle = palette().surface; ctx.fillRect(0, 0, canvas.width, canvas.height);
     for (const p of vis) {
       const img = await loadImage(planImgs.get(p.id));
       ctx.globalAlpha = p.opacity;
-      ctx.drawImage(img, (p.x - u.x1 + pad) * S, (p.y - u.y1 + pad) * S, p.w * p.scale * S, p.h * p.scale * S);
+      ctx.drawImage(img, (x0 + p.x - u.x1 + pad) * S, (p.y - u.y1 + pad) * S, p.w * p.scale * S, p.h * p.scale * S);
     }
     ctx.globalAlpha = 1;
     if (hasEls) {
       // On high-DPI screens Cytoscape renders the PNG at devicePixelRatio times the requested
       // scale, so size the image by its graph bounds instead of trusting its pixel size.
       const g = await loadImage(cy.png({ output: "base64uri", full: true, scale: S }));
-      ctx.drawImage(g, (ebb.x1 - u.x1 + pad) * S, (ebb.y1 - u.y1 + pad) * S, ebb.w * S, ebb.h * S);
+      ctx.drawImage(g, (x0 + ebb.x1 - u.x1 + pad) * S, (ebb.y1 - u.y1 + pad) * S, ebb.w * S, ebb.h * S);
     }
+    if (leg) { ctx.save(); ctx.scale(S, S); leg.draw(ctx, mh); ctx.restore(); }
     canvas.toBlob(b => { try { if (!b) throw new Error("The image was too large for this browser."); download(name, b); } catch (err) { msg("data_msg", "PNG export failed: " + err.message, true); } }, "image/png");
   } catch (err) {
-    msg("data_msg", "PNG export failed: " + err.message, true);
+    msg("data_msg", "PNG export failed: " + ((err && err.message) || err), true);
   }
 };
+$("exLegend").onchange = () => { ui.exportLegend = $("exLegend").checked; setDirty(); };
 
 $("importFile").onchange = async e => {
   const file = e.target.files[0];

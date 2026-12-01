@@ -22,6 +22,10 @@ Everything stays in the browser:
 
 Use Export JSON for backups or to move the map to another browser; CSV import/export covers links and devices.
 
+## PNG export and legend
+
+Import and export > Export PNG saves the diagram as `network-map-<view>-YYYY-MM-DD.png` (2x, reduced automatically for very large maps), in the current light or dark theme and with any visible floor plans underneath. "Include legend" (next to the button, on by default, remembered in this browser) adds a separate legend strip below the map, so it never covers nodes. It shows a title, the layer view, export date and device/link counts, then only the entries present in the export: device types (shape and colour), link media (colour and line style), tentative links, device status (online, offline, unknown, each with a text label) and a floor plan note when a plan is shown. The entries come from the same code as the on-screen legend. Narrow maps are centred on a wider canvas so the legend text isn't clipped. Untick the box for the map alone. Errors appear in the message area under the buttons.
+
 ## PDF link listing
 
 Import and export > Export links PDF writes `network-links-YYYY-MM-DD.pdf`: A4 landscape, selectable text, a repeated header row, zebra striping and "Page X of Y" footers. The first page has a title, generation time, link and device totals and a status summary. Columns: Link ID, Device A, Port A, Device B, Port B, Layer, Media, Speed, VLAN, Status, Tentative, Notes. Rows are sorted by Device A, then port (natural order), then Device B.
