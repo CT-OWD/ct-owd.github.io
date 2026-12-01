@@ -4,6 +4,17 @@ if (!window.cytoscape) {
   document.getElementById("libBanner").hidden = false;
   return;
 }
+/* A share link carries the whole map in the URL fragment. Take it and clear the address bar straight away,
+   so it isn't kept in the visible URL, bookmarks made later, or the history entry the user keeps working in. */
+function takeShareHash() {
+  const h = location.hash;
+  if (!/^#s=/i.test(h)) return null;
+  const payload = h.slice(3).trim();
+  try { history.replaceState(history.state, "", location.pathname + location.search); }
+  catch { try { location.hash = ""; } catch {} }
+  return payload;
+}
+const initialShare = takeShareHash();
 /* ---------- Vocabulary ---------- */
 const TYPES = {
   router: "Router", switch: "Switch", firewall: "Firewall", server: "Server",
@@ -87,11 +98,13 @@ function newId() {
 }
 /* ---------- Undo (one in-memory snapshot) ---------- */
 let undoSnap = null, undoTimer = null, undoGuard = false;
+let ro = false, roStash = null;   // view-only mode (shared map): nothing is saved, the user's own map is parked in roStash
 function clearUndo() {
   undoSnap = null; clearTimeout(undoTimer); undoTimer = null;
   const b = $("undoBtn"); if (b) b.hidden = true;
 }
 function takeSnapshot(label) {
+  if (ro) return;
   try { savePositions(); } catch {}
   undoSnap = {
     label, state: JSON.parse(JSON.stringify(state)), plans: JSON.parse(JSON.stringify(plans)), imgs: new Map(planImgs),
@@ -106,7 +119,7 @@ function takeSnapshot(label) {
 }
 function doUndo() {
   const snap = undoSnap;
-  if (!snap) return false;
+  if (!snap || ro) return false;
   clearUndo(); undoGuard = false;
   stopPlanEdit();
   const planIdsNow = plans.map(p => p.id).join("|"), planIdsThen = snap.plans.map(p => p.id).join("|");
@@ -116,7 +129,7 @@ function doUndo() {
     idb.clear().then(() => Promise.all([...planImgs].map(([k, v]) => idb.put(k, v)))).catch(() => {});
   }
   saveBlocked = false; focusNode = null;
-  reconcileForms(); renderPlans(); render(); clearSelection(); saveNow();
+  reconcileForms(); renderPlans(); render(); clearSelection(); saveNow(); invalidateShare();
   status("Undone: " + snap.label);
   return true;
 }
@@ -139,6 +152,8 @@ function status(text, warn) { $("saveStatus").textContent = text; $("saveStatus"
 const clock = t => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 let saveBlocked = false;   // set when stored data was unreadable; cleared on the user's next action
 function setDirty() {
+  if (ro) return;   // view-only: never schedule a save, never touch saveBlocked
+  invalidateShare();
   if (undoGuard) undoGuard = false; else clearUndo();
   saveBlocked = false;
   ui.dirty = true;
@@ -147,7 +162,7 @@ function setDirty() {
 }
 function saveNow() {
   clearTimeout(saveTimer); saveTimer = null;
-  if (saveBlocked) return;
+  if (ro || saveBlocked) return;
   if (!storage) { status("Autosave isn't available here. Export JSON to keep changes.", true); return; }
   try {
     savePositions();
@@ -265,6 +280,7 @@ window.addEventListener("beforeunload", e => {
 });
 window.addEventListener("pagehide", () => { if (saveTimer) saveNow(); });
 window.addEventListener("storage", e => {
+  if (ro) { if (roStash && (e.key === STORE_KEY || e.key === null)) roStash.otherTab = true; return; }
   if (e.key === STORE_KEY && e.storageArea === storage)
     status("Another tab changed this map. Reload to see it; saving here will overwrite it.", true);
 });
@@ -630,6 +646,7 @@ function showDevice(name, opts) {
     focusNode = null; reconcileForms(); setDirty(); render(); clearSelection();
   };
   wireLinks($("selBody"));
+  if (ro) lockSelection();
   focusHeading(opts);
 }
 
@@ -673,7 +690,12 @@ function showLink(id, opts) {
     reconcileForms(); setDirty(); render(); clearSelection();
   };
   wireLinks($("selBody"));
+  if (ro) lockSelection();
   focusHeading(opts);
+}
+function lockSelection() {
+  $("selBody").querySelectorAll(".status-seg button").forEach(b => { b.disabled = true; });
+  $("selBody").querySelectorAll(".actions").forEach(a => { a.hidden = true; });
 }
 
 function wireLinks(root) {
@@ -719,6 +741,7 @@ function editLink(id) {
 }
 $("l_clear").onclick = clearLinkForm;
 $("l_save").onclick = () => {
+  if (ro) return;
   if (editingLink && !lnk(editingLink)) {
     clearLinkForm();
     return msg("l_msg", "That link was deleted, so nothing was updated. Fill in the form to add a new link.", true);
@@ -776,6 +799,7 @@ function editDevice(name) {
 }
 $("d_clear").onclick = clearDeviceForm;
 $("d_save").onclick = () => {
+  if (ro) return;
   if (editingDevice && !dev(editingDevice)) {
     clearDeviceForm();
     return msg("d_msg", "That device was deleted, so nothing was updated. Fill in the form to add a new device.", true);
@@ -896,6 +920,7 @@ function renderOutage() {
     takeSnapshot("mark all online");
     state.devices.forEach(d => d.status = "online"); setDirty(); render();
   };
+  if (ro && btn) btn.parentNode.hidden = true;
   wireLinks($("outageBody"));
 }
 function updateCounts() {
@@ -1341,7 +1366,7 @@ $("exLegend").onchange = () => { ui.exportLegend = $("exLegend").checked; setDir
 
 $("importFile").onchange = async e => {
   const file = e.target.files[0];
-  if (!file) return;
+  if (!file || ro) return;
   const text = await file.text();
   e.target.value = "";
   try {
@@ -1404,10 +1429,12 @@ $("importFile").onchange = async e => {
   }
 };
 $("loadSample").onclick = () => {
+  if (ro) return;
   if (state.devices.length && !confirm("Replace the current map with the sample?")) return;
   loadSample(); reconcileForms(); setDirty();
 };
 $("clearAll").onclick = () => {
+  if (ro) return;
   if ((state.devices.length || plans.length) && !confirm("Clear every device, link, and floor plan? The copy saved in this browser is cleared too. Export JSON first if you want a backup.")) return;
   takeSnapshot("clear map");
   state = { devices: [], links: [] }; saveBlocked = false;
@@ -1592,7 +1619,7 @@ async function fileToPlanImage(file) {
 $("planFile").onchange = async e => {
   const file = e.target.files[0];
   e.target.value = "";
-  if (!file) return;
+  if (!file || ro) return;
   msg("plan_msg", "Reading " + file.name + "...");
   try {
     const { dataUrl, w, h } = await fileToPlanImage(file);
@@ -1771,6 +1798,326 @@ function scalePlanAt(p, factor, cx, cy0) {
   document.addEventListener("keydown", e => { if (e.key === "Escape" && editingPlan) stopPlanEdit(); });
 })();
 
+/* ---------- Share links ----------
+   Link = <page URL>#s=<prefix>.<base64url payload>. The payload is the map as JSON (the export shape), compressed with
+   deflate-raw. "v1." = plain; "e1." = salt(16) + iv(12) + AES-GCM ciphertext of the compressed bytes, key from
+   PBKDF2-SHA256. Everything lives in the fragment, which browsers never send to a server. */
+const SHARE = { WARN_LEN: 2000, MAX_LINK: 100000, MAX_PAYLOAD: 150000, MAX_JSON: 5 * 1024 * 1024,
+  MAX_DEVICES: 5000, MAX_LINKS: 20000, MAX_STR: 1000, PBKDF2: 600000 };
+class ShareError extends Error {}
+class WrongPassphrase extends ShareError {}
+const streamOk = name => { try { new window[name]("deflate-raw"); return !!(window.Blob && Blob.prototype.stream); } catch { return false; } };
+const canCompress = streamOk("CompressionStream"), canDecompress = streamOk("DecompressionStream");
+const canCrypt = !!(window.crypto && crypto.subtle && crypto.getRandomValues);
+const SHARE_AAD = new TextEncoder().encode("network-map share e1");
+const nfmt = n => Number(n).toLocaleString("en-US");
+const plural = (n, w) => n + " " + w + (n === 1 ? "" : "s");
+
+function toB64u(bytes) {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function fromB64u(t) {
+  if (!/^[A-Za-z0-9_-]*$/.test(t) || t.length % 4 === 1) throw new ShareError("The link is damaged or was cut off when it was copied. Ask for it again.");
+  let b = t.replace(/-/g, "+").replace(/_/g, "/");
+  while (b.length % 4) b += "=";
+  const bin = atob(b), out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+/* Run bytes through a (De)CompressionStream. cap > 0 aborts as soon as the output passes that many bytes (decompression bombs). */
+async function pump(bytes, transform, cap) {
+  const reader = new Blob([bytes]).stream().pipeThrough(transform).getReader();
+  const chunks = []; let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (cap && total > cap) { reader.cancel().catch(() => {}); throw new ShareError("The shared data expands to more than " + (cap / 1048576) + " MB, so it was refused. It may be damaged or malicious."); }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total); let o = 0;
+  chunks.forEach(c => { out.set(c, o); o += c.length; });
+  return out;
+}
+async function deriveKey(pass, salt) {
+  const km = await crypto.subtle.importKey("raw", new TextEncoder().encode(pass.normalize("NFC")), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({ name: "PBKDF2", salt, iterations: SHARE.PBKDF2, hash: "SHA-256" }, km, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+async function encryptBytes(plain, pass) {
+  const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await deriveKey(pass, salt);
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: SHARE_AAD }, key, plain));
+  const out = new Uint8Array(28 + ct.length);
+  out.set(salt, 0); out.set(iv, 16); out.set(ct, 28);
+  return out;
+}
+async function decryptBytes(bytes, pass) {
+  if (bytes.length < 28 + 16) throw new ShareError("The link is damaged or was cut off when it was copied. Ask for it again.");
+  const key = await deriveKey(pass, bytes.slice(0, 16));
+  try { return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: bytes.slice(16, 28), additionalData: SHARE_AAD }, key, bytes.slice(28))); }
+  catch { throw new WrongPassphrase("That passphrase didn't unlock the map. Check it and try again (the link may also be damaged)."); }
+}
+
+/* Best-effort IP scrubbing. Each distinct address becomes a stable token ([ip-1], ...) so names and links stay consistent. */
+const IPV4_RE = /\b\d{1,3}(?:\.\d{1,3}){3}(?:\/\d{1,2})?\b/g;
+const IPV6_RE = /(?<![\w:])(?=[0-9a-f:]*:[0-9a-f:]*:)[0-9a-f:]{3,}(?![\w:])/gi;
+function shareDocument(o) {
+  savePositions();
+  const seen = new Map();
+  const tok = m => { const k = m.toLowerCase(); if (!seen.has(k)) seen.set(k, "[ip-" + (seen.size + 1) + "]"); return seen.get(k); };
+  const sc = v => { v = String(v ?? ""); return o.noIp ? v.replace(IPV4_RE, tok).replace(IPV6_RE, tok) : v; };
+  const r1 = n => Math.round(n * 10) / 10;
+  const devices = state.devices.map(d => {
+    const out = { name: sc(d.name), type: d.type };
+    ["site", "model"].forEach(k => { const v = sc(d[k]); if (v) out[k] = v; });
+    if (!o.noIp && d.mgmt_ip) out.mgmt_ip = d.mgmt_ip;
+    if (!o.noNotes && d.notes) out.notes = sc(d.notes);
+    if (stOf(d) !== "online") out.status = stOf(d);
+    if (Number.isFinite(d.x) && Number.isFinite(d.y)) { out.x = r1(d.x); out.y = r1(d.y); }
+    return out;
+  });
+  const links = state.links.map(l => {
+    const out = { id: l.id, a: sc(l.a), b: sc(l.b), layer: l.layer, media: l.media };
+    ["a_port", "b_port", "speed", "vlans"].forEach(k => { const v = sc(l[k]); if (v) out[k] = v; });
+    if (!o.noNotes && l.notes) out.notes = sc(l.notes);
+    if (l.tentative) out.tentative = true;
+    return out;
+  });
+  return { version: 1, devices, links, plans: [] };
+}
+async function buildShareLink(o) {
+  const json = new TextEncoder().encode(JSON.stringify(shareDocument(o)));
+  const packed = await pump(json, new CompressionStream("deflate-raw"), 0);
+  const body = o.pass ? "e1." + toB64u(await encryptBytes(packed, o.pass)) : "v1." + toB64u(packed);
+  return location.href.split("#")[0] + "#s=" + body;
+}
+
+/* --- Share UI --- */
+const shLen = (t, warn) => { $("sh_len").textContent = t; $("sh_len").classList.toggle("warn", !!warn); };
+function invalidateShare() {
+  try {
+    if (!$("sh_link").value) return;
+    $("sh_link").value = ""; $("sh_copy").disabled = true;
+    shLen("The map or the options changed. Press Create link again.", true);
+  } catch {}
+}
+(() => {
+  const secureNote = "Passphrase protection needs a secure page (https or localhost). This page is open from " +
+    (location.protocol === "file:" ? "a file" : "an insecure address") + ", so links can't be encrypted here.";
+  if (!canCrypt) {
+    $("sh_pass").disabled = true;
+    $("sh_passHint").textContent = secureNote;
+  }
+  if (!canCompress) {
+    $("sh_create").disabled = true;
+    shLen("This browser can't compress share links (CompressionStream is not available). Update your browser, or use Export JSON.", true);
+  } else if (location.protocol === "file:") {
+    shLen("This page is open from a file, so a link made here only works on this computer. Open the https version of the page to make links you can send.", true);
+  }
+  ["sh_noip", "sh_nonotes", "sh_pass"].forEach(id => $(id).addEventListener("input", invalidateShare));
+  $("sh_link").addEventListener("focus", () => $("sh_link").select());
+  $("sh_create").onclick = async () => {
+    const btn = $("sh_create");
+    if (btn.disabled) return;
+    btn.disabled = true;
+    try {
+      $("sh_link").value = ""; $("sh_copy").disabled = true;
+      if (!state.devices.length) { msg("data_msg", "There is nothing to share yet. Add a device or a link first.", true); shLen(""); return; }
+      const pass = canCrypt ? $("sh_pass").value : "";
+      msg("data_msg", pass ? "Encrypting in your browser. This takes a moment..." : "Creating link...");
+      const link = await buildShareLink({ noIp: $("sh_noip").checked, noNotes: $("sh_nonotes").checked, pass });
+      if (link.length > SHARE.MAX_LINK) {
+        shLen("The link would be " + nfmt(link.length) + " characters, over the " + nfmt(SHARE.MAX_LINK) + " limit.", true);
+        msg("data_msg", "This map is too large for a share link. Browsers and apps can't reliably handle links this long. Omit notes or IP addresses to shrink it, or use Export JSON and send the file instead.", true);
+        return;
+      }
+      $("sh_link").value = link; $("sh_copy").disabled = false;
+      if (link.length > SHARE.WARN_LEN) shLen("Link length: " + nfmt(link.length) + " characters. Some chat and email apps cut links longer than about " + nfmt(SHARE.WARN_LEN) + " characters, which would break it. Test it before relying on it, or use Export JSON.", true);
+      else shLen("Link length: " + nfmt(link.length) + " characters.");
+      msg("data_msg", (pass ? "Encrypted link created. Send the passphrase by a different route than the link." : "Link created. Anyone who has it can read the map.") +
+        ($("sh_noip").checked ? " IP addresses were omitted (best effort: check the result)." : "") + ($("sh_nonotes").checked ? " Notes were omitted." : "") + " Floor plans are not included." +
+        (location.protocol === "file:" ? " This page is open from a file, so the link only works on this computer." : ""));
+    } catch (err) {
+      msg("data_msg", "Couldn't create the link: " + ((err && err.message) || err), true);
+    } finally { btn.disabled = !canCompress; }
+  };
+  $("sh_copy").onclick = async () => {
+    const f = $("sh_link");
+    if (!f.value) return;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText && window.isSecureContext !== false) {
+        await navigator.clipboard.writeText(f.value);
+        msg("data_msg", "Link copied to the clipboard."); return;
+      }
+    } catch {}
+    try {
+      f.focus(); f.select(); f.setSelectionRange(0, f.value.length);
+      if (document.execCommand && document.execCommand("copy")) { msg("data_msg", "Link copied to the clipboard."); return; }
+    } catch {}
+    msg("data_msg", "Couldn't copy automatically. The link is selected in the field: press Ctrl+C (Cmd+C on Mac) to copy it.", true);
+  };
+})();
+
+/* --- Opening a link --- */
+function parsePayload(p) {
+  p = String(p || "").trim();
+  if (!p) throw new ShareError("The link has no map data. It may have been cut off when it was copied.");
+  if (p.length > SHARE.MAX_PAYLOAD) throw new ShareError("The link is too long to be a share link made by this tool, so it was refused.");
+  const m = /^([a-z][0-9]+)\.([\s\S]*)$/.exec(p);
+  if (!m || (m[1] !== "v1" && m[1] !== "e1")) throw new ShareError("This link uses a format this page doesn't understand. Ask the sender to create it again, or reload to get the latest version of the page.");
+  return { enc: m[1] === "e1", bytes: fromB64u(m[2]) };
+}
+async function inflateToState(packed) {
+  const text = await pump(packed, new DecompressionStream("deflate-raw"), SHARE.MAX_JSON);
+  let raw;
+  try { raw = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(text), (k, v) => typeof v === "string" && v.length > SHARE.MAX_STR ? v.slice(0, SHARE.MAX_STR) : v); }
+  catch { throw new ShareError("The shared data isn't a readable map. The link may be damaged."); }
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.devices) || !Array.isArray(raw.links)) throw new ShareError("The shared data isn't a network map.");
+  if (raw.devices.length > SHARE.MAX_DEVICES || raw.links.length > SHARE.MAX_LINKS) throw new ShareError("The shared map is larger than this tool accepts (" + nfmt(SHARE.MAX_DEVICES) + " devices, " + nfmt(SHARE.MAX_LINKS) + " links).");
+  const d = normalizeState({ devices: raw.devices, links: raw.links });   // untrusted: plans and prefs are never read from a link
+  if (!d || (!d.devices.length && !d.links.length)) throw new ShareError("The shared map is empty.");
+  d.devices.forEach(x => { if (Math.abs(x.x) > 1e6 || Math.abs(x.y) > 1e6) { delete x.x; delete x.y; } });
+  return { devices: d.devices, links: d.links };
+}
+
+const dlg = $("shareDlg");
+let openSeq = 0, pendingBytes = null, pendingData = null;
+function dlgShow(part, text) {
+  ["shBusy", "shPassForm", "shChoose", "shError"].forEach(id => { $(id).hidden = id !== part; });
+  if (part === "shBusy") $("shBusy").textContent = text || "";
+  if (!dlg.open) { try { dlg.showModal(); } catch { dlg.setAttribute("open", ""); } }
+}
+function dlgError(err) {
+  const known = err instanceof ShareError;
+  const text = known ? err.message : "The link couldn't be read. It may be damaged or cut off. Ask for it again.";
+  $("shErrText").textContent = text;
+  status("Shared map not opened: " + text, true);
+  pendingBytes = pendingData = null;
+  dlgShow("shError");
+  $("shClose").focus();
+}
+function dlgClose() {
+  openSeq++; pendingBytes = pendingData = null;
+  $("shPass").value = "";
+  if (dlg.open) { try { dlg.close(); } catch { dlg.removeAttribute("open"); } }
+}
+function showChoice(data) {
+  pendingData = data;
+  $("shSummary").textContent = "Shared map: " + plural(data.devices.length, "device") + ", " + plural(data.links.length, "link") + ".";
+  dlgShow("shChoose");
+  $("shView").focus();
+}
+async function openShared(payload) {
+  const seq = ++openSeq;
+  pendingBytes = pendingData = null;
+  try {
+    dlgShow("shBusy", "Reading the shared map...");
+    if (!canDecompress) throw new ShareError("This browser can't open share links because DecompressionStream is not available. Use a current version of Chrome, Edge, Firefox or Safari.");
+    const p = parsePayload(payload);
+    if (p.enc) {
+      if (!canCrypt) throw new ShareError("This link is passphrase-protected, and unlocking it needs a secure page (https or localhost) where the browser's crypto functions are available. Open the https version of this page and use the link again.");
+      pendingBytes = p.bytes;
+      $("shPassErr").textContent = "";
+      dlgShow("shPassForm");
+      $("shPass").focus();
+      return;
+    }
+    const data = await inflateToState(p.bytes);
+    if (seq !== openSeq) return;
+    showChoice(data);
+  } catch (err) { if (seq === openSeq) dlgError(err); }
+}
+$("shPassForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const seq = openSeq, pass = $("shPass").value;
+  if (!pendingBytes) return;
+  if (!pass) { $("shPassErr").textContent = "Enter the passphrase."; $("shPass").focus(); return; }
+  $("shUnlock").disabled = true; $("shPassErr").textContent = "";
+  $("shUnlock").textContent = "Unlocking...";
+  try {
+    const packed = await decryptBytes(pendingBytes, pass);
+    const data = await inflateToState(packed);
+    if (seq !== openSeq) return;
+    $("shPass").value = "";
+    showChoice(data);
+  } catch (err) {
+    if (seq !== openSeq) return;
+    if (err instanceof WrongPassphrase) { $("shPassErr").textContent = err.message; $("shPass").select(); $("shPass").focus(); }
+    else dlgError(err);
+  } finally { $("shUnlock").disabled = false; $("shUnlock").textContent = "Unlock"; }
+});
+$("shPassCancel").onclick = dlgClose;
+$("shCancel").onclick = dlgClose;
+$("shClose").onclick = dlgClose;
+dlg.addEventListener("cancel", () => { openSeq++; pendingBytes = pendingData = null; $("shPass").value = ""; });
+$("shView").onclick = () => { const d = pendingData; dlgClose(); if (d) enterReadOnly(d); };
+$("shImport").onclick = () => { const d = pendingData; dlgClose(); if (d) importSharedCopy(d); };
+
+function setReadOnlyUi(on) {
+  document.body.classList.toggle("ro", on);
+  $("roBanner").hidden = !on; $("roNote").hidden = !on;
+  ["linkPanel", "devPanel", "planPanel"].forEach(id => { $(id).hidden = on; });
+  ["importFile", "loadSample", "clearAll", "planFile"].forEach(id => { $(id).disabled = on; });
+  if (!roStash || !on) document.title = "Network map"; else document.title = "Network map (view-only)";
+  cy.autoungrabify(on);
+}
+function enterReadOnly(data) {
+  try {
+    if (!ro) {
+      stopPlanEdit();
+      try { savePositions(); } catch {}
+      if (saveTimer) saveNow();           // flush the user's own pending edit before parking the map
+      clearUndo();
+      roStash = { state, plans, imgs: new Map(planImgs), saveBlocked, dirty: ui.dirty, focusNode,
+        statusText: $("saveStatus").textContent, statusWarn: $("saveStatus").classList.contains("warn"), otherTab: false };
+      ro = true;
+    }
+    state = { devices: data.devices, links: data.links }; plans = []; planImgs.clear();
+    saveBlocked = false; ui.dirty = false; focusNode = null;
+    setReadOnlyUi(true);
+    reconcileForms(); renderPlans(); render({ fit: true }); clearSelection();
+    status("View-only: shared map, " + plural(state.devices.length, "device") + ", " + plural(state.links.length, "link") + ". Nothing is saved.");
+    msg("data_msg", "");
+    $("roReturn").focus();
+  } catch (err) {
+    msg("data_msg", "Couldn't open the shared map: " + ((err && err.message) || err), true);
+    if (ro) leaveReadOnly();
+  }
+}
+function leaveReadOnly() {
+  const s = roStash;
+  if (!ro || !s) return;
+  ro = false; roStash = null;
+  state = s.state; plans = s.plans; planImgs.clear(); s.imgs.forEach((v, k) => planImgs.set(k, v));
+  saveBlocked = s.saveBlocked; ui.dirty = s.dirty; focusNode = s.focusNode;
+  setReadOnlyUi(false);
+  reconcileForms(); renderPlans(); render({ fit: true }); clearSelection();
+  status(s.statusText, s.statusWarn);
+  if (s.otherTab) status("Another tab changed this map while you were viewing a shared map. Reload to see it; saving here will overwrite it.", true);
+  msg("data_msg", "");
+}
+function importSharedCopy(data) {
+  try {
+    if (ro) leaveReadOnly();               // restore the user's map first so the undo snapshot below holds it
+    takeSnapshot("shared map import");
+    state = { devices: data.devices, links: data.links };
+    focusNode = null; reconcileForms(); render({ fit: true }); clearSelection();
+    setDirty(); saveNow();
+    msg("data_msg", "Imported the shared map: " + plural(state.devices.length, "device") + " and " + plural(state.links.length, "link") + "." +
+      (plans.length ? " Your floor plans were kept." : "") + " Undo restores your previous map for 15 seconds.");
+  } catch (err) {
+    msg("data_msg", "Couldn't import the shared map: " + ((err && err.message) || err), true);
+  }
+}
+$("roReturn").onclick = () => { leaveReadOnly(); };
+$("roImport").onclick = () => { if (ro) importSharedCopy(JSON.parse(JSON.stringify({ devices: state.devices, links: state.links }))); };
+window.addEventListener("hashchange", () => {
+  const p = takeShareHash();
+  if (p !== null) openShared(p);
+});
+
 renderPlans();
 
 clearLinkForm();
@@ -1781,4 +2128,5 @@ if (!loadSaved()) {
   else status(storage ? "Sample map. Changes autosave in this browser."
                  : "Autosave isn't available here. Export JSON to keep changes.", !storage);
 }
+if (initialShare !== null) openShared(initialShare);
 })();

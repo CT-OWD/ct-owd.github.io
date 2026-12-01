@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Network map</title>
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://cdnjs.cloudflare.com; style-src 'self' 'sha256-pgvDUBa4IjFA2yuSJ2cqcyxmNYJMborsd0ORcRv9vw8='; img-src 'self' data: blob:; worker-src blob: https://cdnjs.cloudflare.com; connect-src 'self' https://cdnjs.cloudflare.com; font-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
 <meta name="description" content="Interactive network map: draw physical and logical links between devices, track ports, VLANs and outages, and keep everything in your browser.">
 <meta name="theme-color" content="#E9EDF1" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#10151B" media="(prefers-color-scheme: dark)">
@@ -50,6 +51,13 @@
   <button id="undoBtn" class="primary" hidden>Undo</button>
   <span id="saveStatus" role="status"></span>
 </header>
+
+<div id="roBanner" role="region" aria-label="View-only shared map" hidden>
+  <span id="roText"><strong>View-only.</strong> You are looking at a shared map. Nothing here is saved, and your own map is untouched.</span>
+  <button id="roReturn" class="primary" type="button">Return to my map</button>
+  <button id="roImport" type="button" aria-describedby="roImportNote">Import as my copy</button>
+  <span id="roImportNote" class="ro-note">Importing replaces your saved map; Undo is available for 15 seconds.</span>
+</div>
 
 <main>
   <div id="stage">
@@ -182,6 +190,26 @@
         <div class="actions">
           <button id="loadSample">Load sample</button>
         </div>
+        <p class="hint" id="roNote" hidden>Import, Clear map and Load sample are off while you view a shared map. Exports and Share link still work.</p>
+
+        <fieldset class="share" id="shareBox">
+          <legend>Share link</legend>
+          <p class="hint share-warn"><strong>Anyone who has the link can read this map</strong> unless you set a passphrase. A link can't be revoked or made to expire. The map is packed into the part of the link after the <code>#</code>, which browsers don't send to any server, but chat and email apps, browser history and anyone you forward the link to can still see it.</p>
+          <label class="check"><input type="checkbox" id="sh_noip"> Omit IP addresses (management IPs, and addresses written in names, ports and notes)</label>
+          <label class="check"><input type="checkbox" id="sh_nonotes"> Omit notes (device and link notes)</label>
+          <p class="hint">Floor plans are always left out of share links.</p>
+          <label class="f">Passphrase (optional)
+            <input type="password" id="sh_pass" autocomplete="new-password" aria-describedby="sh_passHint" spellcheck="false">
+          </label>
+          <p class="hint" id="sh_passHint">Encrypts the map in this browser with AES-GCM. The passphrase is never put in the link; share it by a different route.</p>
+          <div class="actions"><button class="primary" id="sh_create" type="button">Create link</button></div>
+          <label class="f">Link
+            <input type="text" id="sh_link" readonly spellcheck="false" aria-describedby="sh_len" placeholder="Press Create link">
+          </label>
+          <div class="actions"><button id="sh_copy" type="button" disabled>Copy link</button></div>
+          <div class="msg" id="sh_len" role="status" aria-live="polite"></div>
+        </fieldset>
+
         <div class="msg" id="data_msg" role="status"></div>
       </div>
     </details>
@@ -190,6 +218,33 @@
 
 <datalist id="deviceList"></datalist>
 <datalist id="siteList"></datalist>
+
+<dialog id="shareDlg" aria-labelledby="shareDlgTitle">
+  <h2 id="shareDlgTitle">Shared map</h2>
+  <p id="shBusy" role="status" hidden></p>
+  <form id="shPassForm" hidden>
+    <p>This shared map is protected by a passphrase. It is unlocked in your browser; the passphrase is not sent anywhere.</p>
+    <label class="f">Passphrase <input type="password" id="shPass" autocomplete="off" spellcheck="false" aria-describedby="shPassErr"></label>
+    <p id="shPassErr" class="msg err" role="alert"></p>
+    <div class="actions">
+      <button class="primary" type="submit" id="shUnlock">Unlock</button>
+      <button type="button" id="shPassCancel">Cancel</button>
+    </div>
+  </form>
+  <div id="shChoose" hidden>
+    <p id="shSummary"></p>
+    <p class="hint">View-only shows the map without saving anything. Importing replaces the map saved in this browser (you can undo for 15 seconds); your floor plans are kept.</p>
+    <div class="actions">
+      <button class="primary" type="button" id="shView">Open view-only</button>
+      <button type="button" id="shImport">Import as my copy</button>
+      <button type="button" id="shCancel">Cancel</button>
+    </div>
+  </div>
+  <div id="shError" hidden>
+    <p id="shErrText" class="msg err" role="alert"></p>
+    <div class="actions"><button type="button" id="shClose" class="primary">Close</button></div>
+  </div>
+</dialog>
 
 <div id="libBanner" role="alert" hidden>
   The map library (Cytoscape) failed to load, so the map can't be shown. You may be offline or a content blocker may be blocking cdnjs.cloudflare.com. Check your connection and reload the page.
