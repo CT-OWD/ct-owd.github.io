@@ -760,13 +760,7 @@ function render(opts = {}) {
     color: c.media[l.media] || c.media.other
   }}));
 
-  const selected = cy.$(":selected").map(e => e.id());
-  cy.batch(() => {
-    cy.elements().remove();
-    cy.add(els);
-    cy.edges().toggleClass("noports", !ui.showPorts);
-    selected.forEach(id => cy.getElementById(id).select());
-  });
+  syncGraph(els);
   applyFocus();
   updateCounts();
   renderLegend();
@@ -777,6 +771,57 @@ function render(opts = {}) {
 
   if (opts.layout || !anyPlaced) runLayout(opts.layout || ui.layout, opts.markDirty !== false && !!opts.layout);
   else if (opts.fit) cy.fit(undefined, 40);
+}
+
+/* Diff desired elements against the live graph (by n:/e: ids) and only touch what changed.
+   Compound (group-by-site) structure changes fall back to a full rebuild. */
+function sameVal(a, b) { return a === b || (typeof a === "object" && typeof b === "object" && JSON.stringify(a) === JSON.stringify(b)); }
+function fullRebuild(els) {
+  const selected = cy.$(":selected").map(e => e.id());
+  cy.batch(() => {
+    cy.elements().remove();
+    cy.add(els);
+    cy.edges().toggleClass("noports", !ui.showPorts);
+    selected.forEach(id => cy.getElementById(id).select());
+  });
+}
+function syncGraph(els) {
+  const wantSites = els.filter(e => e.group === "nodes" && e.data.isSite).map(e => e.data.id).sort().join("\u0000");
+  const haveSites = cy.nodes().filter(n => n.data("isSite")).map(n => n.id()).sort().join("\u0000");
+  let rebuild = wantSites !== haveSites;
+  if (!rebuild) {
+    for (const e of els) {
+      if (e.group !== "nodes" || e.data.isSite) continue;
+      const n = cy.getElementById(e.data.id);
+      if (n.length && (n.data("parent") || undefined) !== e.data.parent) { rebuild = true; break; }
+    }
+  }
+  if (rebuild) return fullRebuild(els);
+  const want = new Map(els.map(e => [e.data.id, e]));
+  cy.batch(() => {
+    const drop = cy.elements().filter(x => {
+      const w = want.get(x.id());
+      if (!w) return true;
+      return x.isEdge() && (x.data("source") !== w.data.source || x.data("target") !== w.data.target);
+    });
+    if (drop.length) drop.remove();
+    const add = [];
+    els.forEach(e => {
+      const x = cy.getElementById(e.data.id);
+      if (!x.length) { add.push(e); return; }
+      const patch = {};
+      for (const k in e.data) if (!sameVal(x.data(k), e.data[k])) patch[k] = e.data[k];
+      if (Object.keys(patch).length) x.data(patch);
+      if (e.position && x.isNode()) {
+        const q = x.position();
+        if (q.x !== e.position.x || q.y !== e.position.y) x.position(e.position);
+      }
+    });
+    // parents first so children can attach
+    add.sort((a, b) => (a.data.isSite ? 0 : 1) - (b.data.isSite ? 0 : 1) || (a.group === "edges") - (b.group === "edges"));
+    if (add.length) cy.add(add);
+    cy.edges().forEach(x => { if (x.hasClass("noports") === ui.showPorts) x.toggleClass("noports", !ui.showPorts); });
+  });
 }
 
 const hasPos = d => Number.isFinite(d.x) && Number.isFinite(d.y);
@@ -1138,6 +1183,7 @@ $("d_save").onclick = () => {
 function msg(id, text, err) { const el = $(id); el.setAttribute("role", err ? "alert" : "status"); el.textContent = text; el.classList.toggle("err", !!err); }
 
 /* ---------- Issues ---------- */
+let issueHtml = null;
 function renderIssues() {
   const issues = [];
   const used = new Map();
@@ -1162,9 +1208,12 @@ function renderIssues() {
     issues.push(`<button type="button" class="linklike" data-dev="${esc(d.name)}">${esc(d.name)}</button> has no links.`));
   $("issueCount").textContent = issues.length;
   $("issueCount").classList.toggle("warn", issues.length > 0);
-  $("issueBody").innerHTML = issues.length
+  const html = issues.length
     ? issues.map(i => `<div class="issue">${i}</div>`).join("")
     : '<p class="hint">No duplicate ports, missing ports, or unlinked devices.</p>';
+  if (html === issueHtml) return;
+  issueHtml = html;
+  $("issueBody").innerHTML = html;
   wireLinks($("issueBody"));
 }
 
@@ -1227,24 +1276,53 @@ function renderOutage() {
 }
 function updateCounts() {
   const vis = visibleLinks().length;
-  $("counts").textContent = `${state.devices.length} devices, ${vis}/${state.links.length} links`;
-  $("cy").setAttribute("aria-label", `Network diagram: ${state.devices.length} devices, ${vis} of ${state.links.length} links shown. The Devices list in the side panel is a keyboard-accessible alternative.`);
+  const t = `${state.devices.length} devices, ${vis}/${state.links.length} links`;
+  if ($("counts").textContent !== t) {
+    $("counts").textContent = t;
+    $("cy").setAttribute("aria-label", `Network diagram: ${state.devices.length} devices, ${vis} of ${state.links.length} links shown. The Devices list in the side panel is a keyboard-accessible alternative.`);
+  }
 }
+const devRows = new Map();
 function renderDeviceList() {
   const body = $("devTableBody");
-  const ae = document.activeElement;
-  const had = ae && body.contains(ae) ? ae.dataset.dev : null;
   const sorted = [...state.devices].sort((a, b) => natural(a.name, b.name));
-  body.innerHTML = sorted.map(d => `<tr><th scope="row"><button type="button" class="linklike" data-dev="${esc(d.name)}">${esc(d.name)}</button></th><td>${esc(TYPES[d.type] || d.type)}</td><td>${esc(STATUS[stOf(d)])}</td></tr>`).join("")
-    || '<tr><td colspan="3">No devices.</td></tr>';
-  $("devListCount").textContent = state.devices.length;
-  wireLinks(body);
-  if (had != null) { const b = [...body.querySelectorAll("button[data-dev]")].find(x => x.dataset.dev === had); if (b) b.focus(); }
+  const keep = new Set();
+  const frag = [];
+  sorted.forEach(d => {
+    let r = devRows.get(d.name);
+    if (!r || r.tr.parentNode !== body) {
+      const tr = document.createElement("tr");
+      tr.innerHTML = '<th scope="row"><button type="button" class="linklike"></button></th><td></td><td></td>';
+      const btn = tr.firstChild.firstChild; btn.dataset.dev = d.name; btn.textContent = d.name;
+      wireLinks(tr);
+      r = { tr, type: tr.children[1], st: tr.children[2] };
+      devRows.set(d.name, r);
+    }
+    const t = TYPES[d.type] || d.type, st = STATUS[stOf(d)];
+    if (r.type.textContent !== t) r.type.textContent = t;
+    if (r.st.textContent !== st) r.st.textContent = st;
+    keep.add(d.name); frag.push(r.tr);
+  });
+  devRows.forEach((r, k) => { if (!keep.has(k)) { r.tr.remove(); devRows.delete(k); } });
+  const empty = body.querySelector("td[colspan]");
+  if (!sorted.length) { if (!empty) { body.innerHTML = '<tr><td colspan="3">No devices.</td></tr>'; } }
+  else {
+    if (empty) empty.parentNode.remove();
+    let cur = body.firstChild;
+    frag.forEach(tr => { if (cur === tr) cur = cur.nextSibling; else body.insertBefore(tr, cur); });
+  }
+  const c = String(state.devices.length);
+  if ($("devListCount").textContent !== c) $("devListCount").textContent = c;
 }
+let listKey = "";
 function refreshLists() {
   renderDeviceList();
-  $("deviceList").innerHTML = state.devices.map(d => `<option value="${esc(d.name)}">`).join("");
-  $("siteList").innerHTML = [...new Set(state.devices.map(d => d.site).filter(Boolean))].map(s => `<option value="${esc(s)}">`).join("");
+  const names = state.devices.map(d => d.name), sites = [...new Set(state.devices.map(d => d.site).filter(Boolean))];
+  const key = JSON.stringify([names, sites]);
+  if (key === listKey) return;
+  listKey = key;
+  $("deviceList").innerHTML = names.map(n => `<option value="${esc(n)}">`).join("");
+  $("siteList").innerHTML = sites.map(s => `<option value="${esc(s)}">`).join("");
 }
 function renderLegend() {
   const c = palette();
