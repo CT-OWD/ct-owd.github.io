@@ -203,7 +203,7 @@ h2.sel:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* share links and view-only mode */
 [hidden] { display: none !important; }
-body.ro { grid-template-rows: auto auto 1fr; }
+body.ro, body.framed { grid-template-rows: auto auto 1fr; }
 #roBanner {
   display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 8px 14px;
   background: var(--accent); color: var(--on-accent);
@@ -225,3 +225,11 @@ fieldset.share code { font-family: ui-monospace, Consolas, monospace; }
 #shareDlg form, #shareDlg > div { display: grid; gap: 10px; }
 #shareDlg p { margin: 0; }
 fieldset.share label.check input { flex: none; }
+
+#frameNotice { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; padding: 8px 14px; background: var(--warn); color: var(--on-accent); }
+#frameNotice a { color: var(--on-accent); font-weight: 600; }
+body.framed.ro { grid-template-rows: auto auto auto 1fr; }
+fieldset.share[disabled] { opacity: .55; }
+#shReplaces { font-weight: 600; }
+.restore { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; display: grid; gap: 8px; background: var(--tag); }
+.restore .hint { margin: 0; }

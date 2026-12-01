@@ -52,11 +52,16 @@
   <span id="saveStatus" role="status"></span>
 </header>
 
+<div id="frameNotice" role="alert" hidden>
+  <span><strong>This page is open inside another page.</strong> Importing and sharing are switched off here, because a page that frames this one could trick you into clicking them.</span>
+  <a id="frameOpen" href="index.html" target="_blank" rel="noopener">Open in a new tab</a>
+</div>
+
 <div id="roBanner" role="region" aria-label="View-only shared map" hidden>
   <span id="roText"><strong>View-only.</strong> You are looking at a shared map. Nothing here is saved, and your own map is untouched.</span>
   <button id="roReturn" class="primary" type="button">Return to my map</button>
   <button id="roImport" type="button" aria-describedby="roImportNote">Import as my copy</button>
-  <span id="roImportNote" class="ro-note">Importing replaces your saved map; Undo is available for 15 seconds.</span>
+  <span id="roImportNote" class="ro-note"><strong id="roReplaces"></strong> A copy is kept so you can restore it (Import and export panel); Undo is also available for 15 seconds.</span>
 </div>
 
 <main>
@@ -170,6 +175,13 @@
       <div class="body">
         <p class="hint">Changes save automatically in this browser. Export JSON for a backup, or to move the map to another computer or browser.</p>
         <p class="hint">CSV imports add to the current map. Links CSV columns: a_device, a_port, b_device, b_port, layer, type, speed, vlans, tentative, notes. Devices CSV columns: name, type, site, model, mgmt_ip, status, notes. Status is online, offline, or unknown; tentative is yes or no.</p>
+        <div id="restoreBox" class="restore" hidden>
+          <p id="restoreText" class="hint"></p>
+          <div class="actions">
+            <button id="restoreBtn" type="button">Restore map from before last import</button>
+            <button id="restoreDiscard" type="button">Discard backup</button>
+          </div>
+        </div>
         <label class="f">Import JSON or CSV <input id="importFile" type="file" accept=".json,.csv,text/csv,application/json"></label>
         <div class="actions">
           <button id="exJson">Export JSON</button>
@@ -198,10 +210,14 @@
           <label class="check"><input type="checkbox" id="sh_noip"> Omit IP addresses (management IPs, and addresses written in names, ports and notes)</label>
           <label class="check"><input type="checkbox" id="sh_nonotes"> Omit notes (device and link notes)</label>
           <p class="hint">Floor plans are always left out of share links.</p>
-          <label class="f">Passphrase (optional)
+          <label class="f">Passphrase (optional, at least 12 characters)
             <input type="password" id="sh_pass" autocomplete="new-password" aria-describedby="sh_passHint" spellcheck="false">
           </label>
-          <p class="hint" id="sh_passHint">Encrypts the map in this browser with AES-GCM. The passphrase is never put in the link; share it by a different route.</p>
+          <div class="actions">
+            <button id="sh_gen" type="button">Generate passphrase</button>
+            <label class="ctl"><input type="checkbox" id="sh_show"> Show passphrase</label>
+          </div>
+          <p class="hint" id="sh_passHint">Encrypts the map in this browser with AES-GCM. <strong>The passphrase is the only protection:</strong> the link contains the encrypted map, so anyone who gets the link can try passphrases offline, as fast as their hardware allows. Use at least 12 characters, ideally the generated one, and don't reuse a passphrase. Send it by a different route than the link; it is never put in the link.</p>
           <div class="actions"><button class="primary" id="sh_create" type="button">Create link</button></div>
           <label class="f">Link
             <input type="text" id="sh_link" readonly spellcheck="false" aria-describedby="sh_len" placeholder="Press Create link">
@@ -233,7 +249,8 @@
   </form>
   <div id="shChoose" hidden>
     <p id="shSummary"></p>
-    <p class="hint">View-only shows the map without saving anything. Importing replaces the map saved in this browser (you can undo for 15 seconds); your floor plans are kept.</p>
+    <p id="shReplaces" class="msg warnline"></p>
+    <p class="hint">View-only shows the map without saving anything. Importing replaces the map saved in this browser. A copy of your current map is kept so you can restore it from the Import and export panel, and Undo works for 15 seconds. Your floor plans are kept.</p>
     <div class="actions">
       <button class="primary" type="button" id="shView">Open view-only</button>
       <button type="button" id="shImport">Import as my copy</button>
