@@ -1,0 +1,1500 @@
+(function () {
+document.getElementById("libReload").addEventListener("click", () => location.reload());
+if (!window.cytoscape) {
+  document.getElementById("libBanner").hidden = false;
+  return;
+}
+/* ---------- Vocabulary ---------- */
+const TYPES = {
+  router: "Router", switch: "Switch", firewall: "Firewall", server: "Server",
+  ap: "Access point", wan: "WAN / ISP", "patch-panel": "Patch panel", other: "Other"
+};
+const SHAPES = {
+  router: "ellipse", switch: "round-rectangle", firewall: "octagon", server: "rectangle",
+  ap: "triangle", wan: "barrel", "patch-panel": "rectangle", other: "diamond"
+};
+const MEDIA = {
+  physical: { copper: "Copper", "fiber-sm": "Fiber, single-mode", "fiber-mm": "Fiber, multimode",
+              dac: "DAC / twinax", wireless: "Wireless", other: "Other" },
+  logical:  { routing: "Routing adjacency", tunnel: "Tunnel / VPN", lag: "LAG / port-channel",
+              l2: "L2 / VLAN path", other: "Other" }
+};
+
+function dark() { return window.matchMedia("(prefers-color-scheme: dark)").matches; }
+function palette() {
+  const cs = getComputedStyle(document.documentElement);
+  const v = n => cs.getPropertyValue(n).trim();
+  const d = dark();
+  return {
+    ink: v("--ink"), muted: v("--muted"), surface: v("--surface"), line: v("--line"),
+    accent: v("--accent"), tag: v("--tag"), bg: v("--bg"), down: v("--down"), warn: v("--warn"), group: v("--group"),
+    type: d ? {
+      router: "#5B9BE0", switch: "#45B48F", firewall: "#E0625A", server: "#9C8BD0",
+      ap: "#E3A33B", wan: "#8E9AA6", "patch-panel": "#7C8A99", other: "#A7B1BB"
+    } : {
+      router: "#2F6FB3", switch: "#2A8467", firewall: "#BF3A30", server: "#6A58A3",
+      ap: "#C9820F", wan: "#6E7B87", "patch-panel": "#55606C", other: "#8A96A1"
+    },
+    // Physical colors follow common cable-jacket conventions
+    media: d ? {
+      copper: "#5D9CEC", "fiber-sm": "#E8C62E", "fiber-mm": "#3CC8C8", dac: "#9AA5B1",
+      wireless: "#B38BE0", other: "#A0A8B0",
+      routing: "#C084FC", tunnel: "#F28C3C", lag: "#4FD1A5", l2: "#7AA7FF"
+    } : {
+      copper: "#2F6FD0", "fiber-sm": "#C9A400", "fiber-mm": "#129E9E", dac: "#4F5A66",
+      wireless: "#8E5CC7", other: "#7D8792",
+      routing: "#8E3FD0", tunnel: "#D2691E", lag: "#1F8A68", l2: "#3B64C8"
+    }
+  };
+}
+
+/* ---------- State ---------- */
+let state = { devices: [], links: [] };
+const ui = { view: "physical", vlan: "", layout: "cose", groupSites: false, showPorts: true, showSpeed: false, showTentative: true, outageFocus: false, dirty: false };
+const STATUS = { online: "Online", offline: "Offline", unknown: "Unknown" };
+const stOf = d => (d && STATUS[d.status]) ? d.status : "online";
+let idCounter = 1;
+
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+/* O(1) lookups. Indexes rebuild when the state arrays change identity/length, on a miss, or on demand. */
+const idx = { dArr: null, dLen: -1, lArr: null, lLen: -1, dev: new Map(), devCI: new Map(), lnk: new Map() };
+function rebuildIndex() {
+  idx.dev = new Map(); idx.devCI = new Map(); idx.lnk = new Map();
+  state.devices.forEach(d => { idx.dev.set(d.name, d); if (!idx.devCI.has(d.name.toLowerCase())) idx.devCI.set(d.name.toLowerCase(), d); });
+  state.links.forEach(l => idx.lnk.set(l.id, l));
+  idx.dArr = state.devices; idx.dLen = state.devices.length; idx.lArr = state.links; idx.lLen = state.links.length;
+}
+const idxStale = () => idx.dArr !== state.devices || idx.dLen !== state.devices.length || idx.lArr !== state.links || idx.lLen !== state.links.length;
+function lookup(map, key, ok) {
+  if (idxStale()) rebuildIndex();
+  let v = map().get(key);
+  if (v && ok(v)) return v;
+  rebuildIndex();
+  v = map().get(key);
+  return v && ok(v) ? v : undefined;
+}
+const dev = name => lookup(() => idx.dev, name, d => d.name === name);
+const lnk = id => lookup(() => idx.lnk, id, l => l.id === id);
+const nid = name => "n:" + name;
+const eid = id => "e:" + id;
+const natural = (a, b) => String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: "base" });
+
+function newId() {
+  let id;
+  do { id = "L" + (idCounter++); } while (lnk(id));
+  return id;
+}
+/* ---------- Undo (one in-memory snapshot) ---------- */
+let undoSnap = null, undoTimer = null, undoGuard = false;
+function clearUndo() {
+  undoSnap = null; clearTimeout(undoTimer); undoTimer = null;
+  const b = $("undoBtn"); if (b) b.hidden = true;
+}
+function takeSnapshot(label) {
+  try { savePositions(); } catch {}
+  undoSnap = {
+    label, state: JSON.parse(JSON.stringify(state)), plans: JSON.parse(JSON.stringify(plans)), imgs: new Map(planImgs),
+    cyView: null
+  };
+  // The edit that follows calls setDirty(); keep this snapshot through that one call (and any in the same tick).
+  undoGuard = true; setTimeout(() => { undoGuard = false; }, 0);
+  const b = $("undoBtn");
+  b.textContent = "Undo"; b.setAttribute("aria-label", "Undo: " + label); b.title = "Undo: " + label + " (Ctrl+Z)";
+  b.hidden = false;
+  clearTimeout(undoTimer); undoTimer = setTimeout(clearUndo, 15000);
+}
+function doUndo() {
+  const snap = undoSnap;
+  if (!snap) return false;
+  clearUndo(); undoGuard = false;
+  stopPlanEdit();
+  const planIdsNow = plans.map(p => p.id).join("|"), planIdsThen = snap.plans.map(p => p.id).join("|");
+  state = snap.state; plans = snap.plans;
+  planImgs.clear(); snap.imgs.forEach((v, k) => planImgs.set(k, v));
+  if (planIdsNow !== planIdsThen) {
+    idb.clear().then(() => Promise.all([...planImgs].map(([k, v]) => idb.put(k, v)))).catch(() => {});
+  }
+  saveBlocked = false; focusNode = null;
+  reconcileForms(); renderPlans(); render(); clearSelection(); saveNow();
+  status("Undone: " + snap.label);
+  return true;
+}
+$("undoBtn").onclick = () => doUndo();
+document.addEventListener("keydown", e => {
+  if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== "z" || !undoSnap) return;
+  const t = e.target;
+  if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+  e.preventDefault(); doUndo();
+});
+
+/* ---------- Autosave (browser localStorage) ---------- */
+const STORE_KEY = "network-map:v1";
+const storage = (() => {
+  try { const k = "__nm_test"; localStorage.setItem(k, "1"); localStorage.removeItem(k); return localStorage; }
+  catch { return null; }
+})();
+let saveTimer = null;
+function status(text, warn) { $("saveStatus").textContent = text; $("saveStatus").classList.toggle("warn", !!warn); }
+const clock = t => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+let saveBlocked = false;   // set when stored data was unreadable; cleared on the user's next action
+function setDirty() {
+  if (undoGuard) undoGuard = false; else clearUndo();
+  saveBlocked = false;
+  ui.dirty = true;
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(saveNow, 400);
+}
+function saveNow() {
+  clearTimeout(saveTimer); saveTimer = null;
+  if (saveBlocked) return;
+  if (!storage) { status("Autosave isn't available here. Export JSON to keep changes.", true); return; }
+  try {
+    savePositions();
+    const now = Date.now();
+    storage.setItem(STORE_KEY, JSON.stringify({
+      version: 1, savedAt: now, devices: state.devices, links: state.links, plans,
+      prefs: { view: ui.view, layout: ui.layout, groupSites: ui.groupSites, showPorts: ui.showPorts, showSpeed: ui.showSpeed, showTentative: ui.showTentative }
+    }));
+    ui.dirty = false;
+    status("Saved " + clock(now));
+    if ($("data_msg").dataset.quota) { $("data_msg").dataset.quota = ""; msg("data_msg", ""); }
+  } catch (err) {
+    status("Autosave failed (browser storage may be full). Export JSON to keep changes.", true);
+    const quota = err && (err.name === "QuotaExceededError" || err.name === "NS_ERROR_DOM_QUOTA_REACHED" || err.code === 22 || err.code === 1014);
+    if (quota) { msg("data_msg", "Browser storage is full, so autosave stopped. Export JSON now to keep your changes.", true); $("data_msg").dataset.quota = "1"; }
+  }
+}
+function loadSaved() {
+  if (!storage) return false;
+  let raw = null;
+  try {
+    raw = storage.getItem(STORE_KEY);
+    if (!raw) return false;
+    const d = normalizeState(JSON.parse(raw));
+    if (!d) throw new Error("Saved data has no devices and links arrays.");
+    state = { devices: d.devices, links: d.links };
+    plans = d.plans;
+    loadPlanImages();
+    const p = d.prefs || {};
+    if (MEDIA[p.view] || p.view === "both") setView(p.view, true);
+    if (typeof p.layout === "string" && p.layout && [...$("layout").options].some(o => o.value === p.layout)) { ui.layout = p.layout; $("layout").value = p.layout; }
+    ui.groupSites = !!p.groupSites; $("groupSites").checked = ui.groupSites;
+    ui.showPorts = p.showPorts !== false; $("showPorts").checked = ui.showPorts;
+    ui.showSpeed = !!p.showSpeed; $("showSpeed").checked = ui.showSpeed;
+    ui.showTentative = p.showTentative !== false; $("showTentative").checked = ui.showTentative;
+    render({ fit: true });
+    status(d.savedAt ? "Restored, saved " + new Date(d.savedAt).toLocaleString([], { dateStyle: "short", timeStyle: "short" }) : "Restored from this browser");
+    return true;
+  } catch (err) {
+    try { if (raw) storage.setItem(STORE_KEY + ":corrupt", raw); } catch {}
+    saveBlocked = true;
+    state = { devices: [], links: [] }; plans = [];
+    loadSavedError = "The map saved in this browser couldn't be read, so it was left untouched (a copy is kept under " + STORE_KEY + ":corrupt). Import a backup or make an edit to start over.";
+    return false;
+  }
+}
+let loadSavedError = "";
+
+/* ---------- Normalizing untrusted data (storage, JSON import) ---------- */
+const str = v => (typeof v === "string" || typeof v === "number" || typeof v === "boolean") ? String(v).trim() : "";
+const fin = (v, dflt, lo, hi) => {
+  if (v === null || v === "" || typeof v === "boolean") return dflt;
+  const n = Number(v);
+  if (!Number.isFinite(n)) return dflt;
+  return Math.min(hi ?? Infinity, Math.max(lo ?? -Infinity, n));
+};
+const IMG_RE = /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+\/]*={0,2}$/;
+function normalizePlan(raw, opts) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const hasImg = typeof raw.image === "string" && IMG_RE.test(raw.image);
+  if (opts && opts.requireImage && !hasImg) return null;
+  const id = str(raw.id) || "P" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  const out = {
+    id, name: str(raw.name) || "Floor plan",
+    x: fin(raw.x, 0), y: fin(raw.y, 0),
+    w: fin(raw.w, 100, 1), h: fin(raw.h, 100, 1),
+    scale: fin(raw.scale, 1, 0.001, 1000), opacity: fin(raw.opacity, 0.6, 0, 1),
+    visible: raw.visible !== false
+  };
+  if (hasImg) out.image = raw.image;
+  return out;
+}
+function normalizeState(raw) {
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.devices) || !Array.isArray(raw.links)) return null;
+  const devices = [], byLower = new Map();
+  raw.devices.forEach(r => {
+    if (!r || typeof r !== "object") return;
+    const name = str(r.name);
+    if (!name || byLower.has(name.toLowerCase())) return;
+    const d = { name, type: TYPES[str(r.type)] ? str(r.type) : "other", site: str(r.site), model: str(r.model),
+                mgmt_ip: str(r.mgmt_ip), status: STATUS[str(r.status)] ? str(r.status) : "online", notes: str(r.notes) };
+    if (r.x !== undefined && r.y !== undefined && Number.isFinite(Number(r.x)) && Number.isFinite(Number(r.y)) && r.x !== null && r.y !== null && r.x !== "" && r.y !== "") { d.x = Number(r.x); d.y = Number(r.y); }
+    devices.push(d); byLower.set(name.toLowerCase(), d);
+  });
+  const canon = n => { const k = str(n); if (!k) return ""; let d = byLower.get(k.toLowerCase());
+    if (!d) { d = { name: k, type: "other", site: "", model: "", mgmt_ip: "", status: "online", notes: "" }; devices.push(d); byLower.set(k.toLowerCase(), d); }
+    return d.name; };
+  const ids = new Set(); let n = 1;
+  const links = [];
+  raw.links.forEach(r => {
+    if (!r || typeof r !== "object") return;
+    if (!str(r.a) || !str(r.b) || str(r.a).toLowerCase() === str(r.b).toLowerCase()) return;
+    let id = str(r.id);
+    if (id) { if (ids.has(id)) return; }
+    else { do { id = "L" + n++; } while (ids.has(id)); }
+    ids.add(id);
+    const layer = str(r.layer) === "logical" ? "logical" : "physical";
+    const media = str(r.media);
+    links.push({ id, a: canon(r.a), a_port: str(r.a_port), b: canon(r.b), b_port: str(r.b_port), layer,
+      media: MEDIA[layer][media] ? media : (layer === "logical" ? "other" : "copper"),
+      speed: str(r.speed), vlans: str(r.vlans), notes: str(r.notes), tentative: r.tentative === true || r.tentative === "true" });
+  });
+  const plans = Array.isArray(raw.plans) ? raw.plans.map(p => normalizePlan(p)).filter(Boolean) : [];
+  const seenP = new Set();
+  const uniquePlans = plans.filter(p => !seenP.has(p.id) && seenP.add(p.id));
+  const prefs = raw.prefs && typeof raw.prefs === "object" ? raw.prefs : {};
+  return { devices, links, plans: uniquePlans, prefs, savedAt: Number.isFinite(Number(raw.savedAt)) ? Number(raw.savedAt) : 0 };
+}
+const devCI = name => { const k = String(name ?? "").trim().toLowerCase(); return lookup(() => idx.devCI, k, d => d.name.toLowerCase() === k); };
+
+window.addEventListener("beforeunload", e => {
+  if (saveTimer) saveNow();
+  if (!storage && ui.dirty) { e.preventDefault(); e.returnValue = ""; }
+});
+window.addEventListener("pagehide", () => { if (saveTimer) saveNow(); });
+window.addEventListener("storage", e => {
+  if (e.key === STORE_KEY && e.storageArea === storage)
+    status("Another tab changed this map. Reload to see it; saving here will overwrite it.", true);
+});
+document.addEventListener("visibilitychange", () => { if (document.hidden && saveTimer) saveNow(); });
+
+function ensureDevice(name) {
+  if (!devCI(name)) { state.devices.push({ name, type: "other", site: "", model: "", mgmt_ip: "", notes: "" }); return true; }
+  return false;
+}
+
+function vlanSet(str) {
+  const set = new Set();
+  String(str || "").split(/[,\s;]+/).forEach(part => {
+    const m = part.match(/^(\d+)(?:-(\d+))?$/);
+    if (!m) return;
+    const a = +m[1], b = m[2] ? +m[2] : a;
+    if (b - a > 4094) return;
+    for (let i = a; i <= b; i++) set.add(i);
+  });
+  return set;
+}
+
+/* ---------- Graph ---------- */
+const FONT = getComputedStyle(document.body).fontFamily;
+function buildStyle() {
+  const c = palette();
+  return [
+    { selector: "node", style: {
+      label: "data(label)", "font-family": FONT, "font-size": 11, color: c.ink,
+      "text-valign": "bottom", "text-margin-y": 5, "text-wrap": "wrap", "text-max-width": 130,
+      width: 30, height: 30, shape: "data(shape)", "background-color": "data(color)",
+      "border-width": 2, "border-color": c.surface, "min-zoomed-font-size": 6,
+      "text-background-color": c.bg, "text-background-opacity": 0.85, "text-background-padding": 1, "font-weight": 500
+    }},
+    { selector: 'node[type="patch-panel"]', style: { width: 54, height: 12 } },
+    { selector: 'node[type="wan"]', style: { width: 40, height: 26 } },
+    { selector: ":parent", style: {
+      shape: "round-rectangle", "background-color": c.group, "background-opacity": 1,
+      "border-width": 1, "border-color": c.line, "text-valign": "top", "text-margin-y": -6,
+      "font-size": 13, "font-weight": 600, color: c.muted, padding: 28
+    }},
+    { selector: "edge", style: {
+      width: 2.5, "line-color": "data(color)", "curve-style": "bezier", "font-family": FONT,
+      "source-label": "data(a_port)", "target-label": "data(b_port)",
+      "source-text-offset": 42, "target-text-offset": 42,
+            "font-size": 8.5, color: c.ink,
+      "text-background-color": c.tag, "text-background-opacity": 1,
+      "text-background-padding": 2, "text-background-shape": "roundrectangle",
+      "text-border-width": 1, "text-border-color": "data(color)", "text-border-opacity": 1,
+      "min-zoomed-font-size": 7
+    }},
+    { selector: 'edge[layer="logical"]', style: { "line-style": "dashed", "line-dash-pattern": [7, 4] } },
+    { selector: 'edge[media="wireless"]', style: { "line-style": "dotted" } },
+    { selector: "edge", style: {
+      label: "data(mid)", "text-rotation": "autorotate",
+      "text-background-color": c.surface, "text-background-opacity": 1, "text-background-padding": 1
+    }},
+    { selector: "edge[?tentative]", style: {
+      "line-style": "dashed", "line-dash-pattern": [2, 6], "line-cap": "round", width: 2.5, "line-opacity": 0.85,
+      "font-weight": 700, "font-size": 9.5, color: c.warn
+    }},
+    { selector: 'node[status="offline"]', style: {
+      "background-color": c.line, "border-color": c.down, "border-width": 4, color: c.down, "font-weight": 700
+    }},
+    { selector: 'node[status="unknown"]', style: {
+      "background-color": c.line, "border-color": c.warn, "border-width": 4, "border-style": "dashed", color: c.warn, "font-weight": 700
+    }},
+    { selector: "edge.noports", style: { "source-label": "", "target-label": "" } },
+    { selector: "node:selected", style: { "underlay-color": c.accent, "underlay-opacity": 0.4, "underlay-padding": 7, "underlay-shape": "ellipse" } },
+    { selector: "edge:selected", style: { width: 4.5, "underlay-color": c.accent, "underlay-opacity": 0.35, "underlay-padding": 4 } },
+    { selector: "edge.hl", style: { width: 4.5 } },
+    { selector: ".faded", style: { opacity: 0.12 } },
+    { selector: ":parent.faded", style: { opacity: 0.5 } }
+  ];
+}
+
+const cy = cytoscape({
+  container: $("cy"), style: buildStyle(),
+  minZoom: 0.05, maxZoom: 4, boxSelectionEnabled: false
+});
+
+function visibleLinks() {
+  return state.links.filter(l =>
+    (ui.view === "both" || l.layer === ui.view) && (ui.showTentative || !l.tentative) && dev(l.a) && dev(l.b));
+}
+
+function render(opts = {}) {
+  if (curLayout) { try { curLayout.stop(); } catch {} curLayout = null; }
+  const c = palette();
+  const els = [];
+  rebuildIndex();
+  const anyPlaced = state.devices.some(hasPos);
+  if (anyPlaced) placeNewDevices();
+  if (ui.groupSites) {
+    [...new Set(state.devices.map(d => d.site).filter(Boolean))].forEach(s =>
+      els.push({ group: "nodes", data: { id: "site::" + s, label: s, isSite: true, color: c.group, shape: "round-rectangle" } }));
+  }
+  state.devices.forEach(d => {
+    const st = stOf(d);
+    const data = { id: nid(d.name), name: d.name, status: st, label: d.name + (st === "offline" ? "\n(offline)" : st === "unknown" ? "\n(status unknown)" : ""), type: d.type, color: c.type[d.type] || c.type.other, shape: SHAPES[d.type] || "diamond" };
+    if (ui.groupSites && d.site) data.parent = "site::" + d.site;
+    const el = { group: "nodes", data };
+    if (d.x != null && d.y != null) el.position = { x: d.x, y: d.y };
+    els.push(el);
+  });
+  visibleLinks().forEach(l => els.push({ group: "edges", data: {
+    id: eid(l.id), lid: l.id, source: nid(l.a), target: nid(l.b), a_port: l.a_port || "", b_port: l.b_port || "",
+    layer: l.layer, media: l.media, speed: l.speed || "", tentative: !!l.tentative,
+    mid: [ui.showSpeed ? l.speed : "", l.tentative ? "?" : ""].filter(Boolean).join(" "),
+    color: c.media[l.media] || c.media.other
+  }}));
+
+  syncGraph(els);
+  applyFocus();
+  updateCounts();
+  renderLegend();
+  refreshLists();
+  renderIssues();
+  renderOutage();
+  $("empty").style.display = state.devices.length ? "none" : "grid";
+
+  if (opts.layout || !anyPlaced) runLayout(opts.layout || ui.layout, opts.markDirty !== false && !!opts.layout);
+  else if (opts.fit) cy.fit(undefined, 40);
+}
+
+/* Diff desired elements against the live graph (by n:/e: ids) and only touch what changed.
+   Compound (group-by-site) structure changes fall back to a full rebuild. */
+function sameVal(a, b) { return a === b || (typeof a === "object" && typeof b === "object" && JSON.stringify(a) === JSON.stringify(b)); }
+function fullRebuild(els) {
+  const selected = cy.$(":selected").map(e => e.id());
+  cy.batch(() => {
+    cy.elements().remove();
+    cy.add(els);
+    cy.edges().toggleClass("noports", !ui.showPorts);
+    selected.forEach(id => cy.getElementById(id).select());
+  });
+}
+function syncGraph(els) {
+  const wantSites = els.filter(e => e.group === "nodes" && e.data.isSite).map(e => e.data.id).sort().join("\u0000");
+  const haveSites = cy.nodes().filter(n => n.data("isSite")).map(n => n.id()).sort().join("\u0000");
+  let rebuild = wantSites !== haveSites;
+  if (!rebuild) {
+    for (const e of els) {
+      if (e.group !== "nodes" || e.data.isSite) continue;
+      const n = cy.getElementById(e.data.id);
+      if (n.length && (n.data("parent") || undefined) !== e.data.parent) { rebuild = true; break; }
+    }
+  }
+  if (rebuild) return fullRebuild(els);
+  const want = new Map(els.map(e => [e.data.id, e]));
+  cy.batch(() => {
+    const drop = cy.elements().filter(x => {
+      const w = want.get(x.id());
+      if (!w) return true;
+      return x.isEdge() && (x.data("source") !== w.data.source || x.data("target") !== w.data.target);
+    });
+    if (drop.length) drop.remove();
+    const add = [];
+    els.forEach(e => {
+      const x = cy.getElementById(e.data.id);
+      if (!x.length) { add.push(e); return; }
+      const patch = {};
+      for (const k in e.data) if (!sameVal(x.data(k), e.data[k])) patch[k] = e.data[k];
+      if (Object.keys(patch).length) x.data(patch);
+      if (e.position && x.isNode()) {
+        const q = x.position();
+        if (q.x !== e.position.x || q.y !== e.position.y) x.position(e.position);
+      }
+    });
+    // parents first so children can attach
+    add.sort((a, b) => (a.data.isSite ? 0 : 1) - (b.data.isSite ? 0 : 1) || (a.group === "edges") - (b.group === "edges"));
+    if (add.length) cy.add(add);
+    cy.edges().forEach(x => { if (x.hasClass("noports") === ui.showPorts) x.toggleClass("noports", !ui.showPorts); });
+  });
+}
+
+const hasPos = d => Number.isFinite(d.x) && Number.isFinite(d.y);
+/* Put devices without a position next to a placed neighbor (or the viewport centre) instead of re-running layout. */
+function placeNewDevices() {
+  const ext = cy.extent();
+  const centre = { x: (ext.x1 + ext.x2) / 2, y: (ext.y1 + ext.y2) / 2 };
+  const kids = new Map();
+  state.devices.filter(d => !hasPos(d)).forEach(d => {
+    const nb = state.links.map(l => l.a === d.name ? dev(l.b) : l.b === d.name ? dev(l.a) : null).find(x => x && hasPos(x));
+    const key = nb ? nb.name : "\u0000centre", count = kids.get(key) || 0;
+    kids.set(key, count + 1);
+    const base = nb || centre, ang = count * 2.4 + 0.6;
+    const r = nb ? 110 + 15 * Math.floor(count / 6) : count * 30;
+    d.x = Math.round(base.x + Math.cos(ang) * r);
+    d.y = Math.round(base.y + Math.sin(ang) * r);
+  });
+}
+
+let curLayout = null;
+const BIG_MAP = 300;
+function runLayout(name, markDirty) {
+  if (curLayout) { try { curLayout.stop(); } catch {} curLayout = null; }
+  if (!cy.nodes().length) return;
+  const big = cy.nodes().length > BIG_MAP;
+  let o;
+  if (name === "breadthfirst") {
+    const leaves = cy.nodes().filter(n => !n.isParent());
+    let roots = leaves.filter('[type="wan"]');
+    if (!roots.length) roots = leaves.filter('[type="router"]');
+    o = { name: "breadthfirst", directed: false, spacingFactor: 1.5, avoidOverlap: true, roots: roots.length ? roots : undefined };
+  } else if (name === "concentric") {
+    o = { name: "concentric", concentric: n => n.degree(), levelWidth: () => 2, spacingFactor: 1.1, minNodeSpacing: 30 };
+  } else if (name === "grid") {
+    o = { name: "grid", avoidOverlap: true, spacingFactor: 1.2 };
+  } else {
+    o = { name: "cose", idealEdgeLength: () => 140, nodeRepulsion: () => 1000000, nodeOverlap: 40, edgeElasticity: () => 60,
+          gravity: 0.25, numIter: big ? 600 : 2500, componentSpacing: 120, nestingFactor: 1.2, randomize: true };
+  }
+  // Large force-directed layouts run in animation frames so the page stays responsive.
+  const incremental = big && name !== "breadthfirst" && name !== "concentric" && name !== "grid";
+  o.animate = incremental ? true : false; o.padding = 40; o.fit = true;
+  if (incremental) { o.refresh = 30; o.animationDuration = 0; }
+  const layout = cy.layout(o);
+  curLayout = layout;
+  const prevText = $("saveStatus").textContent, prevWarn = $("saveStatus").classList.contains("warn");
+  let done = false;
+  const finish = () => {
+    if (done) return; done = true;
+    if (curLayout === layout) curLayout = null;
+    savePositions();
+    if (markDirty) setDirty();
+    else if (big && $("saveStatus").textContent === "Laying out\u2026") status(prevText, prevWarn);
+  };
+  layout.one("layoutstop", finish);
+  if (big) {
+    status("Laying out\u2026");
+    // let the status paint before the (partly synchronous) setup work begins
+    setTimeout(() => { if (curLayout === layout) layout.run(); }, 30);
+  } else layout.run();
+}
+
+function savePositions() {
+  cy.nodes().forEach(n => {
+    if (n.isParent()) return;
+    const d = dev(n.data("name"));
+    if (d) { const p = n.position(); d.x = Math.round(p.x); d.y = Math.round(p.y); }
+  });
+}
+cy.on("dragfree", "node", () => { savePositions(); setDirty(); });
+
+/* Focus: VLAN filter or selected-device neighborhood */
+let focusNode = null;
+function applyFocus() {
+  cy.elements().removeClass("faded hl");
+  const vs = vlanSet(ui.vlan);
+  if (focusNode) {
+    const n = cy.getElementById(nid(focusNode));
+    if (n.length) {
+      cy.elements().not(":parent").addClass("faded");
+      n.closedNeighborhood().removeClass("faded");
+      return;
+    }
+  }
+  if (ui.outageFocus) {
+    const bad = cy.nodes().filter(n => !n.isParent() && n.data("status") !== "online");
+    cy.elements().not(":parent").addClass("faded");
+    const near = bad.closedNeighborhood();
+    near.removeClass("faded");
+    bad.connectedEdges().addClass("hl");
+    return;
+  }
+  if (vs.size) {
+    const keep = cy.edges().filter(e => { const l = lnk(e.data("lid")); return l && [...vlanSet(l.vlans)].some(x => vs.has(x)); });
+    cy.elements().addClass("faded");
+    keep.removeClass("faded").addClass("hl");
+    keep.connectedNodes().removeClass("faded");
+    keep.connectedNodes().ancestors().removeClass("faded");
+  }
+}
+
+cy.on("tap", "node", e => {
+  const n = e.target;
+  if (n.isParent()) { focusNode = null; cy.$(":selected").unselect(); applyFocus(); clearSelection(); return; }
+  focusNode = n.data("name"); applyFocus(); showDevice(focusNode);
+});
+cy.on("tap", "edge", e => { focusNode = null; applyFocus(); showLink(e.target.data("lid")); });
+cy.on("tap", e => {
+  if (e.target === cy) { focusNode = null; applyFocus(); clearSelection(); }
+});
+
+/* ---------- Side panel: selection ---------- */
+function clearSelection() {
+  $("selBody").innerHTML = '<p class="hint">Click a device to see its ports and neighbors, or a link to see both ends.</p>';
+}
+function selectDevice(name, opts) {
+  const n = cy.getElementById(nid(name));
+  cy.$(":selected").unselect();
+  if (n.length) { n.select(); cy.animate({ center: { eles: n }, zoom: Math.max(cy.zoom(), 1.1) }, { duration: 250 }); }
+  focusNode = name; applyFocus(); showDevice(name, opts);
+}
+function selectLink(id, opts) {
+  const l = lnk(id);
+  if (!l) return;
+  if (ui.view !== "both" && l.layer !== ui.view) setView("both");
+  const e = cy.getElementById(eid(id));
+  cy.$(":selected").unselect();
+  if (e.length) { e.select(); cy.animate({ center: { eles: e } }, { duration: 250 }); }
+  focusNode = null; applyFocus(); showLink(id, opts);
+}
+
+function focusHeading(opts) {
+  if (opts && opts.focus) { const h = $("selBody").querySelector("h2.sel"); if (h) h.focus(); }
+}
+function showDevice(name, opts) {
+  const d = dev(name);
+  if (!d) return;
+  const rows = state.links.filter(l => l.a === name || l.b === name).map(l => {
+    const local = l.a === name;
+    return { id: l.id, port: local ? l.a_port : l.b_port, nbr: local ? l.b : l.a,
+             nbrPort: local ? l.b_port : l.a_port, l };
+  }).sort((x, y) => natural(x.port || "~", y.port || "~"));
+  $("selBody").innerHTML = `
+    <h2 class="sel" tabindex="-1">${esc(d.name)}</h2>
+    <div class="seg status-seg" role="group" aria-label="Status">
+      ${Object.entries(STATUS).map(([k, v]) => `<button data-st="${k}" aria-pressed="${stOf(d) === k}">${v}</button>`).join("")}
+    </div>
+    <dl class="kv">
+      <dt>Type</dt><dd>${esc(TYPES[d.type] || d.type)}</dd>
+      ${d.site ? `<dt>Site</dt><dd>${esc(d.site)}</dd>` : ""}
+      ${d.model ? `<dt>Model</dt><dd>${esc(d.model)}</dd>` : ""}
+      ${d.mgmt_ip ? `<dt>Mgmt IP</dt><dd>${esc(d.mgmt_ip)}</dd>` : ""}
+      ${d.notes ? `<dt>Notes</dt><dd>${esc(d.notes)}</dd>` : ""}
+    </dl>
+    <div class="actions">
+      <button id="sel_edit">Edit device</button>
+      <button id="sel_link">Add link from here</button>
+      <button class="danger" id="sel_del">Delete</button>
+    </div>
+    ${rows.length ? `<table>
+      <thead><tr><th>Port</th><th>Neighbor</th><th>Their port</th><th>Type</th></tr></thead>
+      <tbody>${rows.map(r => `<tr>
+        <td class="port"><button type="button" class="linklike" data-link="${esc(r.id)}">${esc(r.port || "(none)")}</button></td>
+        <td class="port"><button type="button" class="linklike" data-dev="${esc(r.nbr)}">${esc(r.nbr)}</button></td>
+        <td class="port">${esc(r.nbrPort || "")}</td>
+        <td>${r.l.tentative ? "<strong>Tentative</strong><br>" : ""}${esc((MEDIA[r.l.layer] || {})[r.l.media] || r.l.media)}${r.l.layer === "logical" ? " (logical)" : ""}${r.l.vlans ? "<br>VLAN " + esc(r.l.vlans) : ""}</td>
+      </tr>`).join("")}</tbody></table>` : '<p class="hint">No links yet.</p>'}`;
+  $("selPanel").open = true;
+  $("selBody").querySelectorAll(".status-seg button").forEach(b => b.onclick = () => {
+    const st = b.dataset.st;
+    d.status = st; setDirty(); render(); showDevice(name);
+    const nb = $("selBody").querySelector(`.status-seg button[data-st="${st}"]`); if (nb) nb.focus();
+  });
+  $("sel_edit").onclick = () => editDevice(name);
+  $("sel_link").onclick = () => { clearLinkForm(); $("l_a").value = name; $("linkPanel").open = true; $("l_a_port").focus(); };
+  $("sel_del").onclick = () => {
+    const n = state.links.filter(l => l.a === name || l.b === name).length;
+    if (!confirm(`Delete ${name}${n ? ` and its ${n} link${n > 1 ? "s" : ""}` : ""}?`)) return;
+    takeSnapshot("delete device " + name);
+    state.links = state.links.filter(l => l.a !== name && l.b !== name);
+    state.devices = state.devices.filter(x => x.name !== name);
+    focusNode = null; reconcileForms(); setDirty(); render(); clearSelection();
+  };
+  wireLinks($("selBody"));
+  focusHeading(opts);
+}
+
+function showLink(id, opts) {
+  const l = lnk(id);
+  if (!l) return;
+  $("selBody").innerHTML = `
+    <h2 class="sel" tabindex="-1">${esc(l.a)} to ${esc(l.b)}</h2>
+    <table>
+      <thead><tr><th></th><th>Device</th><th>Port</th></tr></thead>
+      <tbody>
+        <tr><td>A</td><td><button type="button" class="linklike" data-dev="${esc(l.a)}">${esc(l.a)}</button></td><td class="port">${esc(l.a_port || "(none)")}</td></tr>
+        <tr><td>B</td><td><button type="button" class="linklike" data-dev="${esc(l.b)}">${esc(l.b)}</button></td><td class="port">${esc(l.b_port || "(none)")}</td></tr>
+      </tbody>
+    </table>
+    <dl class="kv">
+      <dt>Status</dt><dd>${l.tentative ? "<strong>Tentative</strong>, not confirmed" : "Confirmed"}</dd>
+      <dt>Layer</dt><dd>${l.layer === "logical" ? "Logical" : "Physical"}</dd>
+      <dt>Type</dt><dd>${esc((MEDIA[l.layer] || {})[l.media] || l.media)}</dd>
+      ${l.speed ? `<dt>Speed</dt><dd>${esc(l.speed)}</dd>` : ""}
+      ${l.vlans ? `<dt>VLANs</dt><dd>${esc(l.vlans)}</dd>` : ""}
+      ${l.notes ? `<dt>Notes</dt><dd>${esc(l.notes)}</dd>` : ""}
+    </dl>
+    <div class="actions">
+      <button id="sel_edit">Edit link</button>
+      <button id="sel_tent">${l.tentative ? "Mark confirmed" : "Mark tentative"}</button>
+      <button id="sel_swap">Swap ends</button>
+      <button class="danger" id="sel_del">Delete</button>
+    </div>`;
+  $("selPanel").open = true;
+  $("sel_edit").onclick = () => editLink(id);
+  $("sel_tent").onclick = () => { l.tentative = !l.tentative; setDirty(); render(); showLink(id); };
+  $("sel_swap").onclick = () => {
+    [l.a, l.b] = [l.b, l.a]; [l.a_port, l.b_port] = [l.b_port, l.a_port];
+    setDirty(); render(); showLink(id);
+  };
+  $("sel_del").onclick = () => {
+    if (!confirm(`Delete link ${l.a} ${l.a_port || ""} to ${l.b} ${l.b_port || ""}?`)) return;
+    takeSnapshot("delete link");
+    state.links = state.links.filter(x => x.id !== id);
+    reconcileForms(); setDirty(); render(); clearSelection();
+  };
+  wireLinks($("selBody"));
+  focusHeading(opts);
+}
+
+function wireLinks(root) {
+  root.querySelectorAll("button[data-dev]").forEach(a => a.onclick = () => selectDevice(a.dataset.dev, { focus: true }));
+  root.querySelectorAll("button[data-link]").forEach(a => a.onclick = () => selectLink(a.dataset.link, { focus: true }));
+}
+
+/* ---------- Link form ---------- */
+let editingLink = null;
+/* Reset an edit form whose target no longer exists */
+function reconcileForms() {
+  if (editingLink && !lnk(editingLink)) clearLinkForm();
+  if (editingDevice && !dev(editingDevice)) clearDeviceForm();
+}
+function fillMediaOptions(layer, selected) {
+  $("l_media").innerHTML = Object.entries(MEDIA[layer]).map(([k, v]) =>
+    `<option value="${k}"${k === selected ? " selected" : ""}>${v}</option>`).join("");
+}
+$("l_layer").onchange = () => fillMediaOptions($("l_layer").value);
+function clearLinkForm() {
+  editingLink = null;
+  ["l_a", "l_a_port", "l_b", "l_b_port", "l_speed", "l_vlans", "l_notes"].forEach(i => $(i).value = "");
+  $("l_tentative").checked = false;
+  $("l_layer").value = ui.view === "logical" ? "logical" : "physical";
+  fillMediaOptions($("l_layer").value);
+  $("linkTitle").textContent = "Add link";
+  $("l_save").textContent = "Save link";
+  msg("l_msg", "");
+}
+function editLink(id) {
+  const l = lnk(id);
+  if (!l) return;
+  editingLink = id;
+  $("l_a").value = l.a; $("l_a_port").value = l.a_port || "";
+  $("l_b").value = l.b; $("l_b_port").value = l.b_port || "";
+  $("l_layer").value = l.layer; fillMediaOptions(l.layer, l.media);
+  $("l_speed").value = l.speed || ""; $("l_vlans").value = l.vlans || ""; $("l_notes").value = l.notes || "";
+  $("l_tentative").checked = !!l.tentative;
+  $("linkTitle").textContent = "Edit link";
+  $("l_save").textContent = "Update link";
+  $("linkPanel").open = true;
+  $("l_a_port").focus();
+}
+$("l_clear").onclick = clearLinkForm;
+$("l_save").onclick = () => {
+  if (editingLink && !lnk(editingLink)) {
+    clearLinkForm();
+    return msg("l_msg", "That link was deleted, so nothing was updated. Fill in the form to add a new link.", true);
+  }
+  let a = $("l_a").value.trim(), b = $("l_b").value.trim();
+  if (!a || !b) return msg("l_msg", "Enter a device on both ends.", true);
+  if (a.toLowerCase() === b.toLowerCase()) return msg("l_msg", "Both ends are the same device. Pick a different device for end B.", true);
+  const created = [a, b].filter(ensureDevice);
+  a = devCI(a).name; b = devCI(b).name;
+  const data = {
+    a, a_port: $("l_a_port").value.trim(), b, b_port: $("l_b_port").value.trim(),
+    layer: $("l_layer").value, media: $("l_media").value,
+    speed: $("l_speed").value.trim(), vlans: $("l_vlans").value.trim(), notes: $("l_notes").value.trim(),
+    tentative: $("l_tentative").checked
+  };
+  let id = editingLink;
+  if (id) Object.assign(lnk(id), data);
+  else { id = newId(); state.links.push({ id, ...data }); }
+  if (ui.view !== "both" && data.layer !== ui.view) setView("both", true);
+  if (data.tentative && !ui.showTentative) { ui.showTentative = true; $("showTentative").checked = true; }
+  setDirty();
+  render();
+  const note = created.length ? ` Created ${created.join(" and ")}; set the type under Add device.` : "";
+  const keepA = a;
+  const wasEdit = !!editingLink;
+  clearLinkForm();
+  if (!wasEdit) { $("l_a").value = keepA; }
+  msg("l_msg", (wasEdit ? "Link updated." : "Link saved.") + note);
+  if (!wasEdit) $("l_a_port").focus();
+};
+
+/* ---------- Device form ---------- */
+let editingDevice = null;
+$("d_type").innerHTML = Object.entries(TYPES).map(([k, v]) => `<option value="${k}">${v}</option>`).join("");
+function clearDeviceForm() {
+  editingDevice = null;
+  ["d_name", "d_site", "d_model", "d_ip", "d_notes"].forEach(i => $(i).value = "");
+  $("d_status").value = "online";
+  $("d_type").value = "switch";
+  $("devTitle").textContent = "Add device";
+  $("d_save").textContent = "Save device";
+  msg("d_msg", "");
+}
+function editDevice(name) {
+  const d = dev(name);
+  if (!d) return;
+  editingDevice = name;
+  $("d_name").value = d.name; $("d_type").value = d.type; $("d_site").value = d.site || "";
+  $("d_model").value = d.model || ""; $("d_ip").value = d.mgmt_ip || ""; $("d_notes").value = d.notes || "";
+  $("d_status").value = stOf(d);
+  $("devTitle").textContent = "Edit device";
+  $("d_save").textContent = "Update device";
+  $("devPanel").open = true;
+  $("d_name").focus();
+}
+$("d_clear").onclick = clearDeviceForm;
+$("d_save").onclick = () => {
+  if (editingDevice && !dev(editingDevice)) {
+    clearDeviceForm();
+    return msg("d_msg", "That device was deleted, so nothing was updated. Fill in the form to add a new device.", true);
+  }
+  const name = $("d_name").value.trim();
+  if (!name) return msg("d_msg", "Enter a device name.", true);
+  if (name !== editingDevice && devCI(name) && devCI(name) !== dev(editingDevice)) return msg("d_msg", `${name} already exists. Use a different name or edit that device.`, true);
+  const data = { name, type: $("d_type").value, site: $("d_site").value.trim(),
+                 model: $("d_model").value.trim(), mgmt_ip: $("d_ip").value.trim(), status: $("d_status").value, notes: $("d_notes").value.trim() };
+  if (editingDevice) {
+    const d = dev(editingDevice);
+    if (editingDevice !== name) {
+      state.links.forEach(l => { if (l.a === editingDevice) l.a = name; if (l.b === editingDevice) l.b = name; });
+      if (focusNode === editingDevice) focusNode = name;
+    }
+    Object.assign(d, data);
+  } else {
+    const p = cy.extent();
+    state.devices.push({ ...data, x: Math.round((p.x1 + p.x2) / 2), y: Math.round((p.y1 + p.y2) / 2) });
+  }
+  const wasEdit = !!editingDevice;
+  setDirty();
+  render();
+  clearDeviceForm();
+  msg("d_msg", wasEdit ? "Device updated." : "Device saved.");
+  if (wasEdit) showDevice(name);
+};
+
+function msg(id, text, err) { const el = $(id); el.setAttribute("role", err ? "alert" : "status"); el.textContent = text; el.classList.toggle("err", !!err); }
+
+/* ---------- Issues ---------- */
+let issueHtml = null;
+function renderIssues() {
+  const issues = [];
+  const used = new Map();
+  state.links.filter(l => l.layer === "physical" && !l.tentative).forEach(l => {
+    [[l.a, l.a_port], [l.b, l.b_port]].forEach(([d, p]) => {
+      if (!p) return;
+      const k = d + "\u0000" + p.toLowerCase();
+      if (!used.has(k)) used.set(k, []);
+      used.get(k).push(l.id);
+    });
+    if (!l.a_port || !l.b_port)
+      issues.push(`<button type="button" class="linklike" data-link="${esc(l.id)}">${esc(l.a)} to ${esc(l.b)}</button> is missing a port on ${!l.a_port && !l.b_port ? "both ends" : "one end"}.`);
+  });
+  used.forEach((ids, k) => {
+    if (ids.length < 2) return;
+    const [d, p] = k.split("\u0000");
+    issues.push(`<button type="button" class="linklike" data-dev="${esc(d)}">${esc(d)}</button> port ${esc(p)} is used by ${ids.length} physical links: ` +
+      ids.map(i => `<button type="button" class="linklike" data-link="${esc(i)}">${esc(i)}</button>`).join(", ") + ".");
+  });
+  const linked = new Set(state.links.flatMap(l => [l.a, l.b]));
+  state.devices.filter(d => !linked.has(d.name)).forEach(d =>
+    issues.push(`<button type="button" class="linklike" data-dev="${esc(d.name)}">${esc(d.name)}</button> has no links.`));
+  $("issueCount").textContent = issues.length;
+  $("issueCount").classList.toggle("warn", issues.length > 0);
+  const html = issues.length
+    ? issues.map(i => `<div class="issue">${i}</div>`).join("")
+    : '<p class="hint">No duplicate ports, missing ports, or unlinked devices.</p>';
+  if (html === issueHtml) return;
+  issueHtml = html;
+  $("issueBody").innerHTML = html;
+  wireLinks($("issueBody"));
+}
+
+/* ---------- Header controls ---------- */
+function setView(v, silent) {
+  ui.view = v;
+  document.querySelectorAll("[data-view]").forEach(b => b.setAttribute("aria-pressed", b.dataset.view === v));
+  if (!silent) { render(); setDirty(); }
+}
+document.querySelectorAll("[data-view]").forEach(b => b.onclick = () => setView(b.dataset.view));
+$("vlan").oninput = () => { ui.vlan = $("vlan").value.trim(); focusNode = null; applyFocus(); };
+$("layout").onchange = () => { ui.layout = $("layout").value; setDirty(); };
+$("relayout").onclick = () => runLayout(ui.layout, true);
+$("groupSites").onchange = () => { ui.groupSites = $("groupSites").checked; render(); setDirty(); };
+$("showPorts").onchange = () => { ui.showPorts = $("showPorts").checked; cy.edges().toggleClass("noports", !ui.showPorts); setDirty(); };
+$("showSpeed").onchange = () => { ui.showSpeed = $("showSpeed").checked; render(); setDirty(); };
+$("showTentative").onchange = () => { ui.showTentative = $("showTentative").checked; render(); setDirty(); };
+$("outageFocus").onchange = () => { ui.outageFocus = $("outageFocus").checked; focusNode = null; applyFocus(); };
+$("fit").onclick = () => cy.fit(undefined, 40);
+let searchQ = "", searchIdx = -1;
+$("search").oninput = () => { searchQ = ""; searchIdx = -1; $("searchMsg").textContent = ""; };
+$("search").onkeydown = e => {
+  if (e.key !== "Enter") return;
+  e.preventDefault();
+  const q = $("search").value.trim().toLowerCase();
+  if (!q) { $("searchMsg").textContent = ""; return; }
+  const hits = state.devices.filter(d => [d.name, d.mgmt_ip, d.site, d.model].some(f => String(f || "").toLowerCase().includes(q)));
+  if (!hits.length) { searchQ = ""; searchIdx = -1; $("searchMsg").textContent = "No match"; return; }
+  if (q !== searchQ) { searchQ = q; searchIdx = -1; }
+  searchIdx = (searchIdx + 1) % hits.length;
+  $("searchMsg").textContent = `Match ${searchIdx + 1} of ${hits.length}`;
+  selectDevice(hits[searchIdx].name);
+};
+
+function renderOutage() {
+  const off = state.devices.filter(d => stOf(d) === "offline");
+  const unk = state.devices.filter(d => stOf(d) === "unknown");
+  const tent = state.links.filter(l => l.tentative);
+  const n = off.length + unk.length;
+  $("outageCount").textContent = n;
+  $("outageCount").classList.toggle("down", n > 0);
+  const list = (arr, fn) => `<div class="outage-list">${arr.map(fn).join("")}</div>`;
+  const devRow = d => `<div><button type="button" class="linklike" data-dev="${esc(d.name)}">${esc(d.name)}</button>${d.site ? ", " + esc(d.site) : ""}</div>`;
+  $("outageBody").innerHTML = `
+    <p class="hint">Click a device and set its status at the top of the Selection panel. Outage focus in the top bar fades everything except offline and unknown devices and their neighbors.</p>
+    <h3 class="sub">Offline (${off.length})</h3>${off.length ? list(off, devRow) : '<p class="hint">None.</p>'}
+    <h3 class="sub">Status unknown (${unk.length})</h3>${unk.length ? list(unk, devRow) : '<p class="hint">None.</p>'}
+    <h3 class="sub">Tentative links (${tent.length})</h3>${tent.length ? list(tent, l =>
+      `<div><button type="button" class="linklike" data-link="${esc(l.id)}">${esc(l.a)} ${esc(l.a_port || "")} to ${esc(l.b)} ${esc(l.b_port || "")}</button></div>`) : '<p class="hint">None.</p>'}
+    <div class="actions">
+      <button id="allOnline"${n ? "" : " disabled"}>Mark all devices online</button>
+    </div>`;
+  const btn = $("allOnline");
+  if (btn) btn.onclick = () => {
+    if (!confirm(`Mark ${n} device${n > 1 ? "s" : ""} online?`)) return;
+    takeSnapshot("mark all online");
+    state.devices.forEach(d => d.status = "online"); setDirty(); render();
+  };
+  wireLinks($("outageBody"));
+}
+function updateCounts() {
+  const vis = visibleLinks().length;
+  const t = `${state.devices.length} devices, ${vis}/${state.links.length} links`;
+  if ($("counts").textContent !== t) {
+    $("counts").textContent = t;
+    $("cy").setAttribute("aria-label", `Network diagram: ${state.devices.length} devices, ${vis} of ${state.links.length} links shown. The Devices list in the side panel is a keyboard-accessible alternative.`);
+  }
+}
+const devRows = new Map();
+function renderDeviceList() {
+  const body = $("devTableBody");
+  const sorted = [...state.devices].sort((a, b) => natural(a.name, b.name));
+  const keep = new Set();
+  const frag = [];
+  sorted.forEach(d => {
+    let r = devRows.get(d.name);
+    if (!r || r.tr.parentNode !== body) {
+      const tr = document.createElement("tr");
+      tr.innerHTML = '<th scope="row"><button type="button" class="linklike"></button></th><td></td><td></td>';
+      const btn = tr.firstChild.firstChild; btn.dataset.dev = d.name; btn.textContent = d.name;
+      wireLinks(tr);
+      r = { tr, type: tr.children[1], st: tr.children[2] };
+      devRows.set(d.name, r);
+    }
+    const t = TYPES[d.type] || d.type, st = STATUS[stOf(d)];
+    if (r.type.textContent !== t) r.type.textContent = t;
+    if (r.st.textContent !== st) r.st.textContent = st;
+    keep.add(d.name); frag.push(r.tr);
+  });
+  devRows.forEach((r, k) => { if (!keep.has(k)) { r.tr.remove(); devRows.delete(k); } });
+  const empty = body.querySelector("td[colspan]");
+  if (!sorted.length) { if (!empty) { body.innerHTML = '<tr><td colspan="3">No devices.</td></tr>'; } }
+  else {
+    if (empty) empty.parentNode.remove();
+    let cur = body.firstChild;
+    frag.forEach(tr => { if (cur === tr) cur = cur.nextSibling; else body.insertBefore(tr, cur); });
+  }
+  const c = String(state.devices.length);
+  if ($("devListCount").textContent !== c) $("devListCount").textContent = c;
+}
+let listKey = "";
+function refreshLists() {
+  renderDeviceList();
+  const names = state.devices.map(d => d.name), sites = [...new Set(state.devices.map(d => d.site).filter(Boolean))];
+  const key = JSON.stringify([names, sites]);
+  if (key === listKey) return;
+  listKey = key;
+  $("deviceList").innerHTML = names.map(n => `<option value="${esc(n)}">`).join("");
+  $("siteList").innerHTML = sites.map(s => `<option value="${esc(s)}">`).join("");
+}
+function renderLegend() {
+  const c = palette();
+  const layers = ui.view === "both" ? ["physical", "logical"] : [ui.view];
+  const used = new Set(visibleLinks().map(l => l.layer + ":" + l.media));
+  const rows = [];
+  layers.forEach(layer => Object.entries(MEDIA[layer]).forEach(([k, v]) => {
+    if (!used.has(layer + ":" + k)) return;
+    const dash = layer === "logical" ? 'stroke-dasharray="5 3"' : (k === "wireless" ? 'stroke-dasharray="1.5 3"' : "");
+    rows.push(`<div class="row"><svg width="28" height="8" aria-hidden="true"><line x1="0" y1="4" x2="28" y2="4" stroke="${c.media[k] || c.media.other}" stroke-width="3" ${dash}/></svg>${v}${layer === "logical" && ui.view === "both" ? " (logical)" : ""}</div>`);
+  }));
+  const sw = (svg, text) => rows.push(`<div class="row"><svg width="28" height="14" aria-hidden="true">${svg}</svg>${text}</div>`);
+  if (visibleLinks().some(l => l.tentative))
+    sw(`<line x1="2" y1="7" x2="26" y2="7" stroke="${c.muted}" stroke-width="3" stroke-dasharray="0.1 6" stroke-linecap="round"/><text x="14" y="5" font-size="9" font-weight="700" fill="${c.warn}" text-anchor="middle">?</text>`, "Tentative link");
+  if (state.devices.some(d => stOf(d) === "offline"))
+    sw(`<circle cx="14" cy="7" r="5" fill="${c.line}" stroke="${c.down}" stroke-width="2.5"/>`, "Offline device");
+  if (state.devices.some(d => stOf(d) === "unknown"))
+    sw(`<circle cx="14" cy="7" r="5" fill="none" stroke="${c.warn}" stroke-width="2.5" stroke-dasharray="2.5 2"/>`, "Status unknown");
+  $("legend").innerHTML = rows.join("");
+  $("legend").style.display = rows.length ? "grid" : "none";
+}
+
+/* ---------- Import / export ---------- */
+function download(name, content, type) {
+  const url = typeof content === "string" ? URL.createObjectURL(new Blob([content], { type })) : URL.createObjectURL(content);
+  const a = document.createElement("a");
+  a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+const stamp = () => new Date().toISOString().slice(0, 10);
+function csvCell(v) { v = String(v ?? ""); if (/^[=+\-@\t\r]/.test(v)) v = "'" + v; return /[",\n\r]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; }
+function toCsv(cols, rows) { return [cols.join(","), ...rows.map(r => cols.map(c => csvCell(r[c])).join(","))].join("\n"); }
+function parseCsv(text) {
+  text = String(text).replace(/^\uFEFF/, "");
+  const firstLine = text.split(/\r\n|\n|\r/, 1)[0];
+  const cnt = c => firstLine.split(c).length - 1;
+  const delim = cnt(",") === 0 && cnt(";") > 0 && cnt(";") >= cnt("\t") ? ";" : (cnt(",") === 0 && cnt("\t") > 0 ? "\t" : ",");
+  const rows = []; let row = [], cell = "", q = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (q) {
+      if (ch === '"') { if (text[i + 1] === '"') { cell += '"'; i++; } else q = false; }
+      else cell += ch;
+    } else if (ch === '"') q = true;
+    else if (ch === delim) { row.push(cell); cell = ""; }
+    else if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && text[i + 1] === "\n") i++;
+      row.push(cell); cell = ""; if (row.some(x => x.trim())) rows.push(row); row = [];
+    } else cell += ch;
+  }
+  row.push(cell); if (row.some(x => x.trim())) rows.push(row);
+  if (!rows.length) return [];
+  const head = rows[0].map(h => h.trim().toLowerCase().replace(/\s+/g, "_"));
+  return rows.slice(1).map(r => Object.fromEntries(head.map((h, i) => [h, (r[i] || "").trim()])));
+}
+
+function guarded(label, fn) {
+  return async () => {
+    try { await fn(); }
+    catch (err) { msg("data_msg", label + " failed: " + ((err && err.message) || err), true); }
+  };
+}
+$("exJson").onclick = guarded("JSON export", () => {
+  savePositions();
+  const planOut = plans.map(p => ({ ...p, image: planImgs.get(p.id) || null }));
+  download(`network-map-${stamp()}.json`, JSON.stringify({ version: 1, ...state, plans: planOut }, null, 2), "application/json");
+  msg("data_msg", "Exported JSON.");
+});
+$("exLinks").onclick = guarded("Links CSV export", () => {
+  const rows = state.links.map(l => ({ a_device: l.a, a_port: l.a_port, b_device: l.b, b_port: l.b_port,
+    layer: l.layer, type: l.media, speed: l.speed, vlans: l.vlans, tentative: l.tentative ? "yes" : "no", notes: l.notes }));
+  download(`links-${stamp()}.csv`, toCsv(["a_device", "a_port", "b_device", "b_port", "layer", "type", "speed", "vlans", "tentative", "notes"], rows), "text/csv");
+});
+$("exDevs").onclick = guarded("Devices CSV export", () => {
+  download(`devices-${stamp()}.csv`, toCsv(["name", "type", "site", "model", "mgmt_ip", "status", "notes"], state.devices.map(d => ({ ...d, status: stOf(d) }))), "text/csv");
+});
+$("exPng").onclick = async () => {
+  try {
+  const name = `network-map-${ui.view}-${stamp()}.png`;
+  const vis = plans.filter(p => p.visible && planImgs.get(p.id));
+  if (!vis.length) {
+    if (!cy.elements().length) throw new Error("There is nothing to export yet.");
+    download(name, cy.png({ output: "blob", full: true, scale: 2, bg: palette().surface })); return;
+  }
+    const hasEls = cy.elements().length > 0;
+    const ebb = hasEls ? cy.elements().boundingBox() : null;
+    const u = hasEls ? { x1: ebb.x1, y1: ebb.y1, x2: ebb.x2, y2: ebb.y2 } : { x1: Infinity, y1: Infinity, x2: -Infinity, y2: -Infinity };
+    vis.forEach(p => {
+      u.x1 = Math.min(u.x1, p.x); u.y1 = Math.min(u.y1, p.y);
+      u.x2 = Math.max(u.x2, p.x + p.w * p.scale); u.y2 = Math.max(u.y2, p.y + p.h * p.scale);
+    });
+    const pad = 20;
+    const mw = u.x2 - u.x1 + pad * 2, mh = u.y2 - u.y1 + pad * 2;
+    const S = Math.min(2, Math.sqrt(60e6 / (mw * mh)), 16000 / Math.max(mw, mh));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.ceil(mw * S); canvas.height = Math.ceil(mh * S);
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = palette().surface; ctx.fillRect(0, 0, canvas.width, canvas.height);
+    for (const p of vis) {
+      const img = await loadImage(planImgs.get(p.id));
+      ctx.globalAlpha = p.opacity;
+      ctx.drawImage(img, (p.x - u.x1 + pad) * S, (p.y - u.y1 + pad) * S, p.w * p.scale * S, p.h * p.scale * S);
+    }
+    ctx.globalAlpha = 1;
+    if (hasEls) {
+      // On high-DPI screens Cytoscape renders the PNG at devicePixelRatio times the requested
+      // scale, so size the image by its graph bounds instead of trusting its pixel size.
+      const g = await loadImage(cy.png({ output: "base64uri", full: true, scale: S }));
+      ctx.drawImage(g, (ebb.x1 - u.x1 + pad) * S, (ebb.y1 - u.y1 + pad) * S, ebb.w * S, ebb.h * S);
+    }
+    canvas.toBlob(b => { try { if (!b) throw new Error("The image was too large for this browser."); download(name, b); } catch (err) { msg("data_msg", "PNG export failed: " + err.message, true); } }, "image/png");
+  } catch (err) {
+    msg("data_msg", "PNG export failed: " + err.message, true);
+  }
+};
+
+$("importFile").onchange = async e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const text = await file.text();
+  e.target.value = "";
+  try {
+    if (/\.json$/i.test(file.name) || text.trim().startsWith("{")) {
+      const rawData = JSON.parse(text);
+      const data = normalizeState(rawData);
+      if (!data) throw new Error("The JSON needs devices and links arrays.");
+      if (state.devices.length && !confirm("Replace the current map with this file?")) return;
+      takeSnapshot("JSON import");
+      const dropD = rawData.devices.length - data.devices.length, dropL = rawData.links.length - data.links.length;
+      state = { devices: data.devices, links: data.links };
+      if (Array.isArray(rawData.plans)) await replacePlansFromJson(rawData.plans);
+      focusNode = null; reconcileForms(); render({ fit: true }); setDirty();
+      const dropped = [dropL > 0 ? `${dropL} invalid or duplicate link${dropL === 1 ? "" : "s"}` : "", dropD > 0 ? `${dropD} invalid or duplicate device${dropD === 1 ? "" : "s"}` : ""].filter(Boolean);
+      msg("data_msg", `Loaded ${state.devices.length} devices and ${state.links.length} links.` + (dropped.length ? " Skipped " + dropped.join(" and ") + "." : ""));
+    } else {
+      const rows = parseCsv(text);
+      if (!rows.length) throw new Error("The CSV has no data rows.");
+      const keys = Object.keys(rows[0]);
+      if (keys.includes("a_device") && keys.includes("b_device")) {
+        takeSnapshot("links CSV import");
+        let added = 0, newDevs = 0, skipped = 0, dupes = 0;
+        const key = l => [l.a, l.a_port, l.b, l.b_port, l.layer].map(x => String(x).toLowerCase()).join("\u0001");
+        const seen = new Set(state.links.map(key));
+        rows.forEach(r => {
+          if (!r.a_device || !r.b_device) { skipped++; return; }
+          if (r.a_device.toLowerCase() === r.b_device.toLowerCase()) { skipped++; return; }
+          const layer = (r.layer || "").toLowerCase() === "logical" ? "logical" : "physical";
+          const media = (r.type || r.media || "").toLowerCase();
+          newDevs += ensureDevice(r.a_device) + ensureDevice(r.b_device);
+          const nl = { id: newId(), a: devCI(r.a_device).name, a_port: r.a_port || "", b: devCI(r.b_device).name, b_port: r.b_port || "",
+            layer, media: MEDIA[layer][media] ? media : (layer === "logical" ? "other" : "copper"),
+            speed: r.speed || "", vlans: r.vlans || "", notes: r.notes || "",
+            tentative: /^(y|yes|true|1|tentative)$/i.test(r.tentative || "") };
+          const k = key(nl);
+          if (seen.has(k)) { dupes++; return; }
+          seen.add(k); state.links.push(nl);
+          added++;
+        });
+        setDirty(); render({ fit: !!newDevs });
+        msg("data_msg", `Added ${added} links and ${newDevs} new devices.` + (dupes ? ` Skipped ${dupes} duplicate link${dupes === 1 ? "" : "s"}.` : "") + (skipped ? ` Skipped ${skipped} invalid row${skipped === 1 ? "" : "s"}.` : ""));
+      } else if (keys.includes("name")) {
+        takeSnapshot("devices CSV import");
+        let added = 0, updated = 0;
+        rows.forEach(r => {
+          if (!r.name) return;
+          const type = TYPES[(r.type || "").toLowerCase()] ? r.type.toLowerCase() : "other";
+          const d = devCI(r.name);
+          const data = { type, site: r.site || "", model: r.model || "", mgmt_ip: r.mgmt_ip || r.ip || "", status: STATUS[(r.status || "").toLowerCase()] ? r.status.toLowerCase() : "online", notes: r.notes || "" };
+          if (d) { Object.assign(d, data); updated++; } else { state.devices.push({ name: r.name, ...data }); added++; }
+        });
+        setDirty(); render();
+        msg("data_msg", `Added ${added} devices, updated ${updated}.`);
+      } else {
+        throw new Error("Couldn't tell what this CSV holds. Use a_device and b_device columns for links, or a name column for devices.");
+      }
+    }
+  } catch (err) {
+    msg("data_msg", "Import failed: " + err.message, true);
+  }
+};
+$("loadSample").onclick = () => {
+  if (state.devices.length && !confirm("Replace the current map with the sample?")) return;
+  loadSample(); reconcileForms(); setDirty();
+};
+$("clearAll").onclick = () => {
+  if ((state.devices.length || plans.length) && !confirm("Clear every device, link, and floor plan? The copy saved in this browser is cleared too. Export JSON first if you want a backup.")) return;
+  takeSnapshot("clear map");
+  state = { devices: [], links: [] }; saveBlocked = false;
+  stopPlanEdit(); plans = []; planImgs.clear(); idb.clear().catch(() => {}); renderPlans();
+  focusNode = null; ui.vlan = ""; $("vlan").value = ""; $("search").value = "";
+  clearLinkForm(); clearDeviceForm(); msg("data_msg", "");
+  render(); clearSelection(); saveNow();
+  if (storage) status("Map cleared. Changes save automatically in this browser.");
+};
+
+function onMq(mq, fn) { if (mq.addEventListener) mq.addEventListener("change", fn); else if (mq.addListener) mq.addListener(fn); }
+onMq(window.matchMedia("(prefers-color-scheme: dark)"), () => {
+  cy.style(buildStyle()); render();
+});
+const narrowMq = window.matchMedia("(max-width: 700px)");
+const syncOptions = () => { $("hdrOptions").open = !narrowMq.matches; };
+syncOptions(); onMq(narrowMq, syncOptions);
+
+/* ---------- Sample data ---------- */
+function loadSample() {
+  const D = (name, type, site, model, mgmt_ip) => ({ name, type, site, model: model || "", mgmt_ip: mgmt_ip || "", notes: "" });
+  const devices = [
+    D("ISP-A", "wan", "HQ", "", ""), D("hq-rtr01", "router", "HQ", "ISR 4451", "10.99.0.1"),
+    D("hq-fw01", "firewall", "HQ", "PA-3220", "10.99.0.2"),
+    D("hq-core01", "switch", "HQ", "C9500-48Y4C", "10.99.0.11"), D("hq-core02", "switch", "HQ", "C9500-48Y4C", "10.99.0.12"),
+    D("hq-pp-a01", "patch-panel", "HQ", "24F LC SMF", ""),
+    D("hq-acc01", "switch", "HQ", "C9300-48P", "10.99.0.21"), D("hq-acc02", "switch", "HQ", "C9300-48P", "10.99.0.22"),
+    D("hq-esx01", "server", "HQ", "R750", "10.99.0.51"), D("hq-ap-2f-01", "ap", "HQ", "", ""),
+    D("ISP-B", "wan", "Branch-01", "", ""), D("br-rtr01", "router", "Branch-01", "ISR 1111", "10.98.0.1"),
+    D("br-sw01", "switch", "Branch-01", "C9200-24P", "10.98.0.11"), D("br-ap01", "ap", "Branch-01", "", "")
+  ];
+  let n = 1;
+  const P = (a, ap, b, bp, media, speed, vlans, notes) => ({ id: "L" + n++, a, a_port: ap, b, b_port: bp, layer: "physical", media, speed: speed || "", vlans: vlans || "", notes: notes || "" });
+  const G = (a, ap, b, bp, media, notes) => ({ id: "L" + n++, a, a_port: ap, b, b_port: bp, layer: "logical", media, speed: "", vlans: "", notes: notes || "" });
+  const links = [
+    P("ISP-A", "Demarc", "hq-rtr01", "Gi0/0/0", "copper", "1G", "", "Circuit ID ABC-12345"),
+    P("hq-rtr01", "Te0/1/0", "hq-fw01", "ethernet1/1", "fiber-mm", "10G"),
+    P("hq-fw01", "ethernet1/3", "hq-core01", "Te1/0/48", "fiber-mm", "10G", "10,20,30,99"),
+    P("hq-fw01", "ethernet1/4", "hq-core02", "Te1/0/48", "fiber-mm", "10G", "10,20,30,99"),
+    P("hq-core01", "Hu1/0/49", "hq-core02", "Hu1/0/49", "dac", "100G", "1-4094"),
+    P("hq-core01", "Hu1/0/50", "hq-core02", "Hu1/0/50", "dac", "100G", "1-4094"),
+    P("hq-core01", "Te1/0/1", "hq-pp-a01", "Port 1", "fiber-sm", "10G", "", "Jumper J-0101"),
+    P("hq-pp-a01", "Port 13", "hq-acc01", "Te1/1/1", "fiber-sm", "10G", "10,20,40,99", "IDF-2 riser"),
+    P("hq-core02", "Te1/0/1", "hq-acc01", "Te1/1/2", "fiber-sm", "10G", "10,20,40,99"),
+    P("hq-core01", "Te1/0/2", "hq-acc02", "Te1/1/1", "fiber-sm", "10G", "10,20,40,99"),
+    P("hq-core02", "Te1/0/2", "hq-acc02", "Te1/1/2", "fiber-sm", "10G", "10,20,40,99"),
+    P("hq-core01", "Twe1/0/10", "hq-esx01", "vmnic0", "dac", "25G", "20,30"),
+    P("hq-core02", "Twe1/0/10", "hq-esx01", "vmnic1", "dac", "25G", "20,30"),
+    P("hq-acc02", "Gi1/0/12", "hq-ap-2f-01", "eth0", "copper", "1G", "10,40"),
+    P("ISP-B", "Demarc", "br-rtr01", "Gi0/0/0", "copper", "1G", "", "Circuit ID XYZ-98765"),
+    P("br-rtr01", "Gi0/1/0", "br-sw01", "Gi1/0/24", "copper", "1G", "10,20,40"),
+    P("br-sw01", "Gi1/0/1", "br-ap01", "eth0", "copper", "1G", "10,40"),
+    { ...P("hq-acc01", "Gi1/0/48", "hq-acc02", "", "copper", "1G", "", "Possible old daisy-chain; seen in a 2019 drawing, not verified"), tentative: true },
+    G("hq-rtr01", "Tunnel10 172.16.0.1", "br-rtr01", "Tunnel10 172.16.0.2", "tunnel", "IPsec over internet"),
+    G("hq-core01", "Po1", "hq-core02", "Po1", "lag", "Hu1/0/49-50, StackWise Virtual link"),
+    G("hq-fw01", "ae1.99 10.99.1.1", "hq-core01", "Vl99 10.99.1.2", "routing", "OSPF area 0"),
+    G("hq-fw01", "ae1.99 10.99.1.1", "hq-core02", "Vl99 10.99.1.3", "routing", "OSPF area 0"),
+    G("hq-rtr01", "Tunnel10", "hq-fw01", "ethernet1/1", "routing", "BGP AS 65001 to 65002")
+  ];
+  state = { devices, links };
+  focusNode = null;
+  render({ fit: true });
+}
+
+/* ---------- Floor plans ---------- */
+let plans = [];                 // { id, name, x, y, w, h, scale, opacity, visible } in graph coordinates
+const planImgs = new Map();     // id -> data URL (kept in IndexedDB, not localStorage, because images are large)
+let editingPlan = null;
+
+const idb = (() => {
+  let dbp = null;
+  const open = () => dbp || (dbp = new Promise((res, rej) => {
+    try {
+      const r = indexedDB.open("network-map", 1);
+      r.onupgradeneeded = () => r.result.createObjectStore("images");
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+    } catch (e) { rej(e); }
+  }));
+  const tx = async (mode, fn) => {
+    const db = await open();
+    return new Promise((res, rej) => {
+      const t = db.transaction("images", mode);
+      const req = fn(t.objectStore("images"));
+      t.oncomplete = () => res(req && req.result);
+      t.onerror = () => rej(t.error);
+      t.onabort = () => rej(t.error);
+    });
+  };
+  return {
+    get: k => tx("readonly", st => st.get(k)),
+    put: (k, v) => tx("readwrite", st => st.put(v, k)),
+    del: k => tx("readwrite", st => st.delete(k)),
+    clear: () => tx("readwrite", st => st.clear())
+  };
+})();
+
+function storeImage(id, dataUrl) {
+  planImgs.set(id, dataUrl);
+  idb.put(id, dataUrl).catch(() =>
+    status("Floor plan images can't be saved in this browser. Export JSON to keep them.", true));
+}
+async function loadPlanImages() {
+  for (const p of plans) {
+    try { const v = await idb.get(p.id); if (v) planImgs.set(p.id, v); } catch {}
+  }
+  renderPlans();
+}
+async function replacePlansFromJson(list) {
+  stopPlanEdit();
+  for (const p of plans) idb.del(p.id).catch(() => {});
+  planImgs.clear();
+  plans = [];
+  const seen = new Set();
+  (Array.isArray(list) ? list : []).forEach(raw => {
+    const p = normalizePlan(raw, { requireImage: true });
+    if (!p || seen.has(p.id)) return;
+    seen.add(p.id);
+    const { image, ...meta } = p;
+    plans.push(meta);
+    storeImage(p.id, image);
+  });
+  renderPlans();
+}
+
+function loadImage(src) {
+  return new Promise((res, rej) => {
+    const img = new Image();
+    img.onload = () => res(img);
+    img.onerror = () => rej(new Error("The image couldn't be read."));
+    img.src = src;
+  });
+}
+let pdfReady = null;
+function loadPdfJs() {
+  const base = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/";
+  return pdfReady || (pdfReady = new Promise((res, rej) => {
+    const sc = document.createElement("script");
+    sc.src = base + "pdf.min.js";
+    sc.integrity = "sha512-q+4liFwdPC/bNdhUpZx6aXDx/h77yEQtn4I1slHydcbZK34nLaR3cAeYSJshoxIOq3mjEf7xJE8YWIUHMn+oCQ==";
+    sc.crossOrigin = "anonymous";
+    sc.onload = () => {
+      if (!window.pdfjsLib) { pdfReady = null; rej(new Error("The PDF reader couldn't start. Export the PDF page as a PNG and import that.")); return; }
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc = base + "pdf.worker.min.js"; res(window.pdfjsLib);
+    };
+    sc.onerror = () => { pdfReady = null; rej(new Error("The PDF reader couldn't load. Check your internet connection, or export the PDF page as a PNG and import that.")); };
+    document.head.appendChild(sc);
+  }));
+}
+const MAX_PX = 2000;
+async function fileToPlanImage(file) {
+  // One canvas, one toDataURL pass. The format follows the source: photos stay JPEG, drawings and PDFs stay PNG.
+  const canvas = document.createElement("canvas");
+  const isPdf = /pdf$/i.test(file.type) || /\.pdf$/i.test(file.name);
+  const ctx = canvas.getContext("2d");
+  try {
+    if (isPdf) {
+      const lib = await loadPdfJs();
+      const pdf = await lib.getDocument({ data: await file.arrayBuffer() }).promise;
+      const page = await pdf.getPage(1);
+      const v1 = page.getViewport({ scale: 1 });
+      const vp = page.getViewport({ scale: Math.min(5, MAX_PX / Math.max(v1.width, v1.height)) });
+      canvas.width = Math.max(1, Math.round(vp.width)); canvas.height = Math.max(1, Math.round(vp.height));
+      ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+      await page.render({ canvasContext: ctx, viewport: vp }).promise;
+    } else {
+      const url = URL.createObjectURL(file);
+      let img;
+      try { img = await loadImage(url); } finally { setTimeout(() => URL.revokeObjectURL(url), 1000); }
+      const w = img.naturalWidth || 1600, h = img.naturalHeight || 1200;
+      const k = Math.min(1, MAX_PX / Math.max(w, h));
+      canvas.width = Math.max(1, Math.round(w * k)); canvas.height = Math.max(1, Math.round(h * k));
+      ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    }
+    const jpeg = /^image\/(jpeg|webp)$/i.test(file.type);
+    const dataUrl = jpeg ? canvas.toDataURL("image/jpeg", 0.85) : canvas.toDataURL("image/png");
+    return { dataUrl, w: canvas.width, h: canvas.height };
+  } finally { canvas.width = canvas.height = 0; }
+}
+
+$("planFile").onchange = async e => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  msg("plan_msg", "Reading " + file.name + "...");
+  try {
+    const { dataUrl, w, h } = await fileToPlanImage(file);
+    const ext = cy.extent();
+    const scale = (ext.w * 0.85) / w;
+    const p = {
+      id: "P" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+      name: file.name.replace(/\.[^.]+$/, ""), w, h, scale, opacity: 0.6, visible: true,
+      x: ext.x1 + (ext.w - w * scale) / 2, y: ext.y1 + (ext.h - h * scale) / 2
+    };
+    plans.push(p);
+    storeImage(p.id, dataUrl);
+    renderPlans();
+    setDirty();
+    msg("plan_msg", "Imported. Move and resize it to line up with your devices.");
+    startPlanEdit(p.id);
+  } catch (err) {
+    msg("plan_msg", "Import failed: " + err.message, true);
+  }
+};
+
+function syncPlans() {
+  const z = cy.zoom(), pan = cy.pan();
+  plans.forEach(p => {
+    const el = document.getElementById("plan-img-" + p.id);
+    if (!el) return;
+    el.style.transform = `translate(${pan.x + p.x * z}px, ${pan.y + p.y * z}px) scale(${z * p.scale})`;
+    el.style.opacity = p.opacity;
+    el.style.display = p.visible ? "" : "none";
+  });
+}
+cy.on("viewport resize", syncPlans);
+
+function renderPlans() {
+  const host = $("plans");
+  const want = plans.filter(p => planImgs.get(p.id));
+  const keep = new Set(want.map(p => "plan-img-" + p.id));
+  [...host.children].forEach(el => { if (!keep.has(el.id)) el.remove(); });
+  want.forEach(p => {
+    let img = document.getElementById("plan-img-" + p.id);
+    const src = planImgs.get(p.id);
+    if (!img || img.parentNode !== host) {
+      img = document.createElement("img");
+      img.id = "plan-img-" + p.id; img.alt = ""; img.draggable = false;
+    }
+    if (img.getAttribute("src") !== src) img.src = src;
+    img.width = Number(p.w) || 100; img.height = Number(p.h) || 100;
+    host.appendChild(img);   // keeps DOM order in step with plan order
+  });
+  const ae = document.activeElement;
+  const prevRow = ae && $("planList").contains(ae) && ae.closest(".plan");
+  const prevFocus = prevRow ? { id: prevRow.dataset.id, k: ae.dataset.k, act: ae.dataset.act } : null;
+  syncPlans();
+  $("planCount").textContent = plans.length;
+  $("planList").innerHTML = plans.map(p => `
+    <div class="plan" data-id="${esc(p.id)}">
+      <div class="top">
+        <input type="checkbox" data-k="visible" ${p.visible ? "checked" : ""} aria-label="Show ${esc(p.name)}">
+        <input type="text" data-k="name" value="${esc(p.name)}" aria-label="Floor plan name">
+      </div>
+      ${planImgs.get(p.id) ? "" : '<p class="msg err">Image not found in this browser. Import it again or load a JSON backup.</p>'}
+      <label class="f">Opacity <input type="range" data-k="opacity" min="0.05" max="1" step="0.05" value="${Number(p.opacity) || 0.6}"></label>
+      <div class="actions">
+        <button data-act="edit">Move and resize</button>
+        <button data-act="fit">Zoom to plan</button>
+        <button data-act="back">Send to back</button>
+        <button class="danger" data-act="del">Remove</button>
+      </div>
+    </div>`).join("");
+  $("planList").querySelectorAll(".plan").forEach(row => {
+    const p = plans.find(x => x.id === row.dataset.id);
+    row.querySelector('[data-k="visible"]').onchange = e => { p.visible = e.target.checked; syncPlans(); setDirty(); };
+    row.querySelector('[data-k="name"]').onchange = e => { p.name = e.target.value.trim() || "Floor plan"; setDirty(); };
+    row.querySelector('[data-k="opacity"]').oninput = e => { p.opacity = +e.target.value; syncPlans(); setDirty(); };
+    row.querySelector('[data-act="edit"]').onclick = () => startPlanEdit(p.id);
+    row.querySelector('[data-act="fit"]').onclick = () => {
+      const ext = cy.extent(), z = cy.zoom();
+      const vw = ext.w * z, vh = ext.h * z;
+      const nz = Math.min(4, Math.max(0.05, 0.92 * Math.min(vw / (p.w * p.scale), vh / (p.h * p.scale))));
+      cy.viewport({ zoom: nz, pan: { x: (vw - p.w * p.scale * nz) / 2 - p.x * nz, y: (vh - p.h * p.scale * nz) / 2 - p.y * nz } });
+    };
+    row.querySelector('[data-act="back"]').onclick = () => {
+      plans = [p, ...plans.filter(x => x !== p)]; renderPlans(); setDirty();
+    };
+    row.querySelector('[data-act="del"]').onclick = () => {
+      if (!confirm(`Remove floor plan "${p.name}"? Devices stay where they are.`)) return;
+      if (editingPlan === p.id) stopPlanEdit();
+      plans = plans.filter(x => x !== p); planImgs.delete(p.id); idb.del(p.id).catch(() => {});
+      renderPlans(); setDirty();
+    };
+  });
+  if (prevFocus) {
+    const row = [...$("planList").querySelectorAll(".plan")].find(r => r.dataset.id === prevFocus.id);
+    const sel = prevFocus.k ? `[data-k="${prevFocus.k}"]` : `[data-act="${prevFocus.act}"]`;
+    const t = row && row.querySelector(sel) || $("planList").querySelector(".plan [data-act]");
+    if (t) t.focus();
+  }
+}
+
+/* Move-and-resize mode: an overlay captures drag and scroll so devices and the map stay put */
+function startPlanEdit(id) {
+  const p = plans.find(x => x.id === id);
+  if (!p) return;
+  if (!p.visible) { p.visible = true; renderPlans(); }
+  editingPlan = id;
+  $("planEdit").hidden = false;
+  $("planBar").hidden = false;
+  $("planBarText").textContent = `Adjusting "${p.name}": drag or use arrow keys to move (Shift for larger steps), scroll or use the buttons to resize.`;
+  $("planEdit").focus();
+}
+function stopPlanEdit() {
+  if (!editingPlan) return;
+  const id = editingPlan;
+  editingPlan = null;
+  const hadFocus = $("planEdit").contains(document.activeElement) || $("planBar").contains(document.activeElement);
+  $("planEdit").hidden = true;
+  $("planBar").hidden = true;
+  setDirty();
+  if (hadFocus) {
+    const row = [...$("planList").querySelectorAll(".plan")].find(r => r.dataset.id === id);
+    const b = row && row.querySelector('[data-act="edit"]');
+    if (b) b.focus();
+  }
+}
+function scalePlanAt(p, factor, cx, cy0) {
+  const z = cy.zoom(), pan = cy.pan();
+  const mx = (cx - pan.x) / z, my = (cy0 - pan.y) / z;
+  p.x = mx - (mx - p.x) * factor; p.y = my - (my - p.y) * factor;
+  p.scale *= factor;
+  syncPlans();
+}
+(() => {
+  const ov = $("planEdit");
+  let drag = null;
+  ov.addEventListener("pointerdown", e => {
+    if (!editingPlan) return;
+    drag = { x: e.clientX, y: e.clientY };
+    ov.setPointerCapture(e.pointerId);
+  });
+  ov.addEventListener("pointermove", e => {
+    if (!drag) return;
+    const p = plans.find(x => x.id === editingPlan), z = cy.zoom();
+    p.x += (e.clientX - drag.x) / z; p.y += (e.clientY - drag.y) / z;
+    drag = { x: e.clientX, y: e.clientY };
+    syncPlans();
+  });
+  const end = () => { drag = null; };
+  ov.addEventListener("pointerup", end);
+  ov.addEventListener("pointercancel", end);
+  ov.addEventListener("wheel", e => {
+    e.preventDefault();
+    const p = plans.find(x => x.id === editingPlan);
+    if (!p) return;
+    const r = ov.getBoundingClientRect();
+    scalePlanAt(p, Math.exp(-e.deltaY * 0.0015), e.clientX - r.left, e.clientY - r.top);
+  }, { passive: false });
+  const step = f => {
+    const p = plans.find(x => x.id === editingPlan);
+    if (!p) return;
+    const r = ov.getBoundingClientRect();
+    scalePlanAt(p, f, r.width / 2, r.height / 2);
+  };
+  ov.addEventListener("keydown", e => {
+    const d = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+    if (!d || !editingPlan || e.altKey || e.ctrlKey || e.metaKey) return;
+    const p = plans.find(x => x.id === editingPlan);
+    if (!p) return;
+    e.preventDefault();
+    const px = e.shiftKey ? 50 : 10, z = cy.zoom();
+    p.x += d[0] * px / z; p.y += d[1] * px / z;
+    syncPlans();
+  });
+  $("planSmaller").onclick = () => step(1 / 1.1);
+  $("planLarger").onclick = () => step(1.1);
+  $("planDone").onclick = stopPlanEdit;
+  document.addEventListener("keydown", e => { if (e.key === "Escape" && editingPlan) stopPlanEdit(); });
+})();
+
+renderPlans();
+
+clearLinkForm();
+clearDeviceForm();
+if (!loadSaved()) {
+  loadSample();
+  if (loadSavedError) { status(loadSavedError, true); msg("data_msg", loadSavedError, true); }
+  else status(storage ? "Sample map. Changes autosave in this browser."
+                 : "Autosave isn't available here. Export JSON to keep changes.", !storage);
+}
+})();
