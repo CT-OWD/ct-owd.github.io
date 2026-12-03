@@ -22,6 +22,10 @@ Everything stays in the browser:
 
 Use Export JSON (or a floor-plan bundle) for backups or to move the map to another browser; CSV import/export covers links and devices.
 
+## Port tag declutter
+
+Where many links meet one device their port tags would pile up. With Options > "Declutter labels" (on by default, remembered in this browser) each tag is slid along its own link, away from the device, to the first spot that clears the other tags, the speed tags and the device symbols and names. The result is recomputed after a layout, a drag, an edit and when Port tags or Speeds change; it works in graph units, so it holds at every zoom level. A tag that fits nowhere is hidden (a speed tag that lands on another speed tag or a device is hidden too). Hovering or selecting a device or link shows its hidden tags, placed on top at the first free spot. The PNG export draws what is on screen, so tags hidden by declutter are not in the image unless their device or link is selected; the message under the export buttons says how many were left out. Untick the option to get every tag at its fixed position, as before. The work is per link end with a spatial grid, not pairwise over all tags (about 80 ms for 400 devices and 680 links).
+
 ## PNG export and legend
 
 Import and export > Export PNG saves the diagram as `network-map-<view>-YYYY-MM-DD.png` (2x, reduced automatically for very large maps), in the current light or dark theme and with any visible floor plans underneath. "Include legend" (next to the button, on by default, remembered in this browser) adds a separate legend strip below the map, so it never covers nodes. It shows a title, the layer view, export date and device/link counts, then only the entries present in the export: device types (shape and colour), link media (colour and line style), tentative links, device status (online, offline, unknown, each with a text label) and a floor plan note when a plan is shown. The entries come from the same code as the on-screen legend. Narrow maps are centred on a wider canvas so the legend text isn't clipped. Untick the box for the map alone. Errors appear in the message area under the buttons.

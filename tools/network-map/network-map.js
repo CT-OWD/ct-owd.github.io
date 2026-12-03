@@ -65,7 +65,7 @@ function palette() {
 
 /* ---------- State ---------- */
 let state = { devices: [], links: [] };
-const ui = { view: "physical", vlan: "", layout: "cose", groupSites: false, showPorts: true, showSpeed: false, showTentative: true, exportLegend: true, outageFocus: false, dirty: false };
+const ui = { view: "physical", vlan: "", layout: "cose", groupSites: false, showPorts: true, showSpeed: false, declutter: true, showTentative: true, exportLegend: true, outageFocus: false, dirty: false };
 const STATUS = nullo({ online: "Online", offline: "Offline", unknown: "Unknown" });
 const stOf = d => (d && STATUS[d.status]) ? d.status : "online";
 let idCounter = 1;
@@ -175,7 +175,7 @@ function saveNow() {
     const now = Date.now();
     storage.setItem(STORE_KEY, JSON.stringify({
       version: 1, savedAt: now, devices: state.devices, links: state.links, plans,
-      prefs: { view: ui.view, layout: ui.layout, groupSites: ui.groupSites, showPorts: ui.showPorts, showSpeed: ui.showSpeed, showTentative: ui.showTentative, exportLegend: ui.exportLegend }
+      prefs: { view: ui.view, layout: ui.layout, groupSites: ui.groupSites, showPorts: ui.showPorts, showSpeed: ui.showSpeed, declutter: ui.declutter, showTentative: ui.showTentative, exportLegend: ui.exportLegend }
     }));
     ui.dirty = false;
     status("Saved " + clock(now));
@@ -203,6 +203,7 @@ function loadSaved() {
     ui.groupSites = !!p.groupSites; $("groupSites").checked = ui.groupSites;
     ui.showPorts = p.showPorts !== false; $("showPorts").checked = ui.showPorts;
     ui.showSpeed = !!p.showSpeed; $("showSpeed").checked = ui.showSpeed;
+    ui.declutter = p.declutter !== false; $("declutter").checked = ui.declutter;
     ui.showTentative = p.showTentative !== false; $("showTentative").checked = ui.showTentative;
     ui.exportLegend = p.exportLegend !== false; $("exLegend").checked = ui.exportLegend;
     render({ fit: true });
@@ -396,7 +397,7 @@ function buildStyle() {
     { selector: "edge", style: {
       width: 2.5, "line-color": "data(color)", "curve-style": "bezier", "font-family": FONT,
       "source-label": "data(a_port)", "target-label": "data(b_port)",
-      "source-text-offset": "data(toff)", "target-text-offset": "data(toff)",
+      "source-text-offset": "data(so)", "target-text-offset": "data(to)",
       "font-size": 8.5, color: c.ink,
       "text-background-color": c.tag, "text-background-opacity": 1,
       "text-background-padding": 2, "text-background-shape": "roundrectangle",
@@ -411,6 +412,11 @@ function buildStyle() {
       label: "data(mid)", "text-rotation": "autorotate",
       "text-background-color": c.surface, "text-background-opacity": 1, "text-background-padding": 1
     }},
+    /* Declutter (see declutterLabels): crowded tags are hidden (hs/ht/hm) and shown again while their device or link is hovered or selected (rv). */
+    { selector: "edge.hs", style: { "source-label": "" } },
+    { selector: "edge.ht", style: { "target-label": "" } },
+    { selector: "edge.hm", style: { label: "" } },
+    { selector: "edge.rv", style: { "z-index": 50 } },
     { selector: "edge[?tentative]", style: {
       "line-style": "dashed", "line-dash-pattern": [2, 6], "line-cap": "round", width: 2.5, "line-opacity": 0.85,
       "font-weight": 700, "font-size": 9.5, color: c.warn
@@ -492,7 +498,205 @@ function refreshParallel() {
     const p = info.get(e.data("lid"));
     if (p && p.toff !== e.data("toff")) e.data("toff", p.toff);
   }));
+  declutterLabels();
 }
+
+/* ---------- Label declutter ----------
+   Port tags sit on their own line, toff px from the device. Where many links meet one device they pile up, so after every
+   layout, drag and render each tag is slid along its own line (never sideways, so it stays on its link) to the first spot
+   that clears the tags already placed, the speed tags, and the device bodies and names. Tags that fit nowhere are hidden
+   (class hs/ht/hm) and come back while their device or link is hovered or selected. Everything is in graph units, as are
+   the label sizes, so the result holds at every zoom level and in the PNG export. Work is per tag with a spatial grid
+   (cost ~ number of links), not pairwise over all tags. */
+const TAG_STEP = 6, TAG_MIN = 14, TAG_MAX = 150, TAG_MAX_REVEAL = 260, TAG_FONT = 8.5, TAG_FONT_TENT = 9.5;
+const textCtx = document.createElement("canvas").getContext("2d");
+const textW = (font, t) => { textCtx.font = font; return textCtx.measureText(t).width; };
+const edgeFont = e => e.data("tentative") ? `700 ${TAG_FONT_TENT}px ${FONT}` : `${TAG_FONT}px ${FONT}`;
+const boxOf = (cx, cy, w, h, a) => ({ x: cx, y: cy, w, h, a: a || 0 });
+function aabb(b) {
+  if (!b.a) return { x1: b.x - b.w / 2, y1: b.y - b.h / 2, x2: b.x + b.w / 2, y2: b.y + b.h / 2 };
+  const c = Math.abs(Math.cos(b.a)), s = Math.abs(Math.sin(b.a)), hw = (b.w * c + b.h * s) / 2, hh = (b.w * s + b.h * c) / 2;
+  return { x1: b.x - hw, y1: b.y - hh, x2: b.x + hw, y2: b.y + hh };
+}
+function corners(b) {
+  const c = Math.cos(b.a), s = Math.sin(b.a), hw = b.w / 2, hh = b.h / 2;
+  return [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]].map(([x, y]) => [b.x + x * c - y * s, b.y + x * s + y * c]);
+}
+function boxesHit(A, B) {
+  const a = A.bb || (A.bb = aabb(A)), b = B.bb || (B.bb = aabb(B));
+  if (a.x2 <= b.x1 || b.x2 <= a.x1 || a.y2 <= b.y1 || b.y2 <= a.y1) return false;
+  if (!A.a && !B.a) return true;
+  const PA = corners(A), PB = corners(B);
+  for (const P of [PA, PB]) for (let i = 0; i < 2; i++) {
+    const ax = [P[i + 1][0] - P[i][0], P[i + 1][1] - P[i][1]];
+    const pr = Q => { let lo = Infinity, hi = -Infinity; Q.forEach(p => { const d = p[0] * ax[0] + p[1] * ax[1]; lo = Math.min(lo, d); hi = Math.max(hi, d); }); return [lo, hi]; };
+    const ra = pr(PA), rb = pr(PB), n = Math.hypot(ax[0], ax[1]) || 1;
+    if (ra[1] <= rb[0] + 0.5 * n || rb[1] <= ra[0] + 0.5 * n) return false;
+  }
+  return true;
+}
+function makeGrid() {
+  const cell = 48, cells = new Map();
+  const keys = bb => { const k = []; for (let i = Math.floor(bb.x1 / cell); i <= Math.floor(bb.x2 / cell); i++) for (let j = Math.floor(bb.y1 / cell); j <= Math.floor(bb.y2 / cell); j++) k.push(i + "," + j); return k; };
+  return {
+    add(b) { b.bb = aabb(b); keys(b.bb).forEach(k => (cells.get(k) || cells.set(k, []).get(k)).push(b)); },
+    hits(b) { b.bb = aabb(b); for (const k of keys(b.bb)) { const l = cells.get(k); if (l) for (const o of l) if (o !== b && boxesHit(b, o)) return true; } return false; }
+  };
+}
+/* Points along the drawn line of an edge, source end first: straight, or the quadratic of a parallel link. */
+function edgePoly(e) {
+  const A = e.sourceEndpoint(), B = e.targetEndpoint(), cpd = e.data("pcount") > 1 ? e.data("cpd") : 0;
+  if (!cpd) return [[A.x, A.y], [B.x, B.y]];
+  const sp = e.source().position(), tp = e.target().position(), dx = tp.x - sp.x, dy = tp.y - sp.y, len = Math.hypot(dx, dy) || 1;
+  const cx = (sp.x + tp.x) / 2 - dy / len * cpd, cy2 = (sp.y + tp.y) / 2 + dx / len * cpd, pts = [];
+  for (let i = 0; i <= 10; i++) {
+    const t = i / 10, u = 1 - t;
+    pts.push([u * u * A.x + 2 * u * t * cx + t * t * B.x, u * u * A.y + 2 * u * t * cy2 + t * t * B.y]);
+  }
+  return pts;
+}
+function polyLen(poly) { let L = 0; for (let i = 1; i < poly.length; i++) L += Math.hypot(poly[i][0] - poly[i - 1][0], poly[i][1] - poly[i - 1][1]); return L; }
+/* Point at arc length d from the first point, and the line's angle there. */
+function polyAt(poly, d) {
+  let acc = 0;
+  for (let i = 1; i < poly.length; i++) {
+    const dx = poly[i][0] - poly[i - 1][0], dy = poly[i][1] - poly[i - 1][1], seg = Math.hypot(dx, dy);
+    if (acc + seg >= d || i === poly.length - 1) { const f = seg ? (d - acc) / seg : 0; return { x: poly[i - 1][0] + dx * f, y: poly[i - 1][1] + dy * f, ang: Math.atan2(dy, dx) }; }
+    acc += seg;
+  }
+  return { x: poly[0][0], y: poly[0][1], ang: 0 };
+}
+function nodeObstacles(grids) {
+  const grid = { add: b => grids.forEach(g => g.add(b)) };
+  cy.nodes().forEach(n => {
+    if (n.isParent()) return;
+    const p = n.position(), w = n.outerWidth(), h = n.outerHeight();
+    grid.add(boxOf(p.x, p.y, w + 2, h + 2));
+    const lines = String(n.data("label") || "").split("\n");
+    let rows = 0, wid = 0;
+    lines.forEach(t => { const tw = textW(`500 11px ${FONT}`, t); rows += Math.max(1, Math.ceil(tw / 130)); wid = Math.max(wid, Math.min(130, tw)); });
+    if (wid) grid.add(boxOf(p.x, p.y + h / 2 + 5 + rows * 6.5, wid + 4, rows * 13 + 2));
+  });
+}
+/* One tag per link end: geometry, size and the offsets it may use. */
+function tagEnds(e) {
+  const ends = [];
+  const font = edgeFont(e), fs = e.data("tentative") ? TAG_FONT_TENT : TAG_FONT;
+  const poly = edgePoly(e), L = polyLen(poly), rev = poly.slice().reverse();
+  [["s", e.data("a_port"), poly, "so"], ["t", e.data("b_port"), rev, "to"]].forEach(([side, text, pl, key]) => {
+    if (text && ui.showPorts) ends.push({ e, side, key, poly: pl, L, base: e.data("toff"),
+      w: textW(font, text) + 10, h: fs * 1.2 + 7 });
+  });
+  return ends;
+}
+function midBox(e) {
+  const t = e.data("mid");
+  if (!t) return null;
+  const poly = edgePoly(e), m = polyAt(poly, polyLen(poly) / 2), font = edgeFont(e), fs = e.data("tentative") ? TAG_FONT_TENT : TAG_FONT;
+  let a = m.ang; if (a > Math.PI / 2) a -= Math.PI; else if (a <= -Math.PI / 2) a += Math.PI;
+  return boxOf(m.x, m.y, textW(font, t) + 4, fs * 1.2 + 4, a);
+}
+/* First offset (preferring the current one, then further out, then nearer in) whose box is free; null if none. */
+function findSpot(end, grid, maxT, reach) {
+  const hi = Math.min(maxT, end.L * (reach || 0.42)), cands = [end.base];
+  for (let t = end.base + TAG_STEP; t <= hi; t += TAG_STEP) cands.push(t);
+  for (let t = end.base - TAG_STEP; t >= TAG_MIN; t -= TAG_STEP) cands.push(t);
+  for (const t of cands) {
+    const p = polyAt(end.poly, t), b = boxOf(p.x, p.y, end.w, end.h);
+    if (!grid.hits(b)) return { t: Math.round(t), box: b };
+  }
+  return null;
+}
+let tagBase = new Map();   // edge id -> the declutter result: { so, to, hs, ht, hm }
+let tagGrid = null, tagNodeGrid = null, tagHidden = 0;
+function declutterLabels() {
+  const t0 = performance.now();
+  const edges = cy.edges(), res = new Map();
+  tagHidden = 0; tagGrid = null;
+  if (!ui.declutter) {
+    edges.forEach(e => res.set(e.id(), { so: e.data("toff"), to: e.data("toff"), hs: false, ht: false, hm: false }));
+  } else {
+    const grid = makeGrid(), ends = [];
+    tagNodeGrid = makeGrid();
+    nodeObstacles([grid, tagNodeGrid]);
+    edges.forEach(e => { res.set(e.id(), { so: e.data("toff"), to: e.data("toff"), hs: false, ht: false, hm: false }); });
+    // speed tags first: they stay where they are; one that lands on another speed tag or on a device is hidden
+    edges.forEach(e => {
+      const b = midBox(e);
+      if (!b) return;
+      if (grid.hits(b)) { res.get(e.id()).hm = true; return; }
+      grid.add(b);
+    });
+    edges.forEach(e => tagEnds(e).forEach(x => { x.node = x.side === "s" ? e.source().id() : e.target().id(); ends.push(x); }));
+    // busiest devices first, then by link id, so the result doesn't depend on drawing order
+    ends.forEach(x => { x.ndeg = cy.getElementById(x.node).degree(false); });
+    ends.sort((a, b) => b.ndeg - a.ndeg || (a.node < b.node ? -1 : a.node > b.node ? 1 : 0) || cmpLid({ id: a.e.data("lid") }, { id: b.e.data("lid") }));
+    ends.forEach(x => {
+      const r = res.get(x.e.id()), spot = findSpot(x, grid, TAG_MAX);
+      if (!spot) { r[x.side === "s" ? "hs" : "ht"] = true; tagHidden++; return; }
+      grid.add(spot.box); x.box = spot.box;
+      r[x.key] = spot.t;
+    });
+    tagGrid = grid;
+  }
+  cy.batch(() => edges.forEach(e => {
+    const r = res.get(e.id());
+    ["so", "to"].forEach(k => { if (e.data(k) !== r[k]) e.data(k, r[k]); });
+    [["hs", r.hs], ["ht", r.ht], ["hm", r.hm]].forEach(([c, on]) => { if (e.hasClass(c) !== on) e.toggleClass(c, on); });
+    if (e.hasClass("rv")) e.removeClass("rv");
+  }));
+  tagBase = res; revealed = [];
+  declutterLabels.ms = performance.now() - t0;
+  applyReveal();
+}
+/* Hover and selection: hidden tags of the hovered/selected devices and links are shown, each at the first free spot
+   (further out than usual); the tags already on screen stay where they are. */
+let revealed = [], hoverEl = null, revealQueued = false;
+function queueReveal() {
+  if (revealQueued) return;
+  revealQueued = true;
+  requestAnimationFrame(() => { revealQueued = false; applyReveal(); });
+}
+function applyReveal() {
+  cy.batch(() => {
+    revealed.forEach(e => {
+      if (!e.inside()) return;
+      const r = tagBase.get(e.id());
+      if (!r) return;
+      ["so", "to"].forEach(k => { if (e.data(k) !== r[k]) e.data(k, r[k]); });
+      e.toggleClass("hs", r.hs).toggleClass("ht", r.ht).toggleClass("hm", r.hm).removeClass("rv");
+    });
+    revealed = [];
+    if (!ui.declutter || !tagGrid) return;
+    let want = cy.collection();
+    const addNode = n => { if (n.length && !n.isParent()) want = want.union(n.connectedEdges()); };
+    if (hoverEl) { if (hoverEl.isNode()) addNode(hoverEl); else if (hoverEl.inside()) want = want.union(hoverEl); }
+    if (focusNode) addNode(cy.getElementById(nid(focusNode)));
+    want = want.union(cy.edges(":selected"));
+    const local = makeGrid(), placed = [];
+    want.forEach(e => {
+      const r = tagBase.get(e.id());
+      if (!r || !(r.hs || r.ht || r.hm)) return;
+      revealed.push(e);
+      if (r.hm) e.removeClass("hm");
+      tagEnds(e).forEach(x => {
+        if (!(x.side === "s" ? r.hs : r.ht)) return;
+        const both = { hits: b => tagGrid.hits(b) || local.hits(b), add: b => local.add(b) };
+        // free spot first; failing that, one that only clashes with other links' tags (the revealed ones are drawn on top)
+        const onTop = { hits: b => tagNodeGrid.hits(b) || local.hits(b) };
+        const spot = findSpot(x, both, TAG_MAX_REVEAL, 0.85) || findSpot(x, onTop, TAG_MAX_REVEAL, 0.85);
+        const t = spot ? spot.t : x.base;
+        if (spot) local.add(spot.box);
+        e.data(x.key, t); e.removeClass(x.side === "s" ? "hs" : "ht");
+      });
+      e.addClass("rv");
+    });
+  });
+}
+cy.on("mouseover", "node, edge", e => { hoverEl = e.target; queueReveal(); });
+cy.on("mouseout", "node, edge", () => { hoverEl = null; queueReveal(); });
+cy.on("select unselect", "edge", queueReveal);
+cy.container().addEventListener("mouseleave", () => { if (hoverEl) { hoverEl = null; queueReveal(); } });
 
 function render(opts = {}) {
   if (curLayout) { try { curLayout.stop(); } catch {} curLayout = null; }
@@ -515,7 +719,7 @@ function render(opts = {}) {
   });
   const vlinks = visibleLinks(), par = parallelInfo(vlinks);
   vlinks.forEach(l => els.push({ group: "edges", data: {
-    ...par.get(l.id),
+    ...par.get(l.id), so: par.get(l.id).toff, to: par.get(l.id).toff,
     id: eid(l.id), lid: l.id, source: nid(l.a), target: nid(l.b), a_port: l.a_port || "", b_port: l.b_port || "",
     layer: l.layer, media: l.media, speed: l.speed || "", tentative: !!l.tentative,
     mid: [ui.showSpeed ? l.speed : "", l.tentative ? "?" : ""].filter(Boolean).join(" "),
@@ -523,6 +727,7 @@ function render(opts = {}) {
   }}));
 
   syncGraph(els);
+  declutterLabels();
   applyFocus();
   updateCounts();
   renderLegend();
@@ -658,6 +863,7 @@ cy.on("dragfree", "node", () => { savePositions(); refreshParallel(); setDirty()
 /* Focus: VLAN filter or selected-device neighborhood */
 let focusNode = null;
 function applyFocus() {
+  queueReveal();
   cy.elements().removeClass("faded hl");
   const vs = vlanSet(ui.vlan);
   if (focusNode) {
@@ -998,7 +1204,8 @@ $("vlan").oninput = () => { ui.vlan = $("vlan").value.trim(); focusNode = null; 
 $("layout").onchange = () => { ui.layout = $("layout").value; setDirty(); };
 $("relayout").onclick = () => runLayout(ui.layout, true);
 $("groupSites").onchange = () => { ui.groupSites = $("groupSites").checked; render(); setDirty(); };
-$("showPorts").onchange = () => { ui.showPorts = $("showPorts").checked; cy.edges().toggleClass("noports", !ui.showPorts); setDirty(); };
+$("showPorts").onchange = () => { ui.showPorts = $("showPorts").checked; cy.edges().toggleClass("noports", !ui.showPorts); declutterLabels(); setDirty(); };
+$("declutter").onchange = () => { ui.declutter = $("declutter").checked; declutterLabels(); setDirty(); };
 $("showSpeed").onchange = () => { ui.showSpeed = $("showSpeed").checked; render(); setDirty(); };
 $("showTentative").onchange = () => { ui.showTentative = $("showTentative").checked; render(); setDirty(); };
 $("outageFocus").onchange = () => { ui.outageFocus = $("outageFocus").checked; focusNode = null; applyFocus(); };
@@ -1436,6 +1643,12 @@ $("exPdf").onclick = async () => {
     btn.disabled = false;
   }
 };
+/* The PNG shows the diagram as it is on screen, so port tags that declutter hid stay out of it (unless their device or link is selected). Say so. */
+function hiddenTagsNote() {
+  const n = cy.edges().filter(e => !e.hasClass("rv") && (e.hasClass("hs") || e.hasClass("ht"))).length;
+  if (ui.declutter && ui.showPorts && n)
+    msg("data_msg", `Exported. ${n} crowded port tag${n === 1 ? " was" : "s were"} left out of the image; select the device before exporting to include its tags, or untick Declutter labels.`);
+}
 $("exPng").onclick = async () => {
   try {
     const name = `network-map-${ui.view}-${stamp()}.png`;
@@ -1444,7 +1657,7 @@ $("exPng").onclick = async () => {
     if (!hasEls && !vis.length) throw new Error("There is nothing to export yet.");
     const withLegend = $("exLegend").checked;
     if (!vis.length && !withLegend) {
-      download(name, cy.png({ output: "blob", full: true, scale: 2, bg: palette().surface })); return;
+      download(name, cy.png({ output: "blob", full: true, scale: 2, bg: palette().surface })); hiddenTagsNote(); return;
     }
     const ebb = hasEls ? cy.elements().boundingBox() : null;
     const u = hasEls ? { x1: ebb.x1, y1: ebb.y1, x2: ebb.x2, y2: ebb.y2 } : { x1: Infinity, y1: Infinity, x2: -Infinity, y2: -Infinity };
@@ -1479,7 +1692,7 @@ $("exPng").onclick = async () => {
       ctx.drawImage(g, (x0 + ebb.x1 - u.x1 + pad) * S, (ebb.y1 - u.y1 + pad) * S, ebb.w * S, ebb.h * S);
     }
     if (leg) { ctx.save(); ctx.scale(S, S); leg.draw(ctx, mh); ctx.restore(); }
-    canvas.toBlob(b => { try { if (!b) throw new Error("The image was too large for this browser."); download(name, b); } catch (err) { msg("data_msg", "PNG export failed: " + err.message, true); } }, "image/png");
+    canvas.toBlob(b => { try { if (!b) throw new Error("The image was too large for this browser."); download(name, b); hiddenTagsNote(); } catch (err) { msg("data_msg", "PNG export failed: " + err.message, true); } }, "image/png");
   } catch (err) {
     msg("data_msg", "PNG export failed: " + ((err && err.message) || err), true);
   }
